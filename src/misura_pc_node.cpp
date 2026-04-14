@@ -1,18 +1,21 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <std_msgs/msg/float64.hpp> // [NUOVO] Necessario per pubblicare il singolo numero per rqt_plot
 
+// Librerie TF2
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>
 
+// Librerie PCL
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl/filters/crop_box.h>
 #include <pcl/segmentation/extract_clusters.h>
 #include <pcl/search/kdtree.h>
-#include <cmath> // Per std::isfinite
+#include <cmath> 
 
 class MisuraPcNode : public rclcpp::Node
 {
@@ -28,23 +31,25 @@ public:
         cluster_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
             "/debug/biggest_cluster", 10);
 
+        // [NUOVO] Publisher per il dato numerico da mandare a rqt_plot
+        measure_publisher_ = this->create_publisher<std_msgs::msg::Float64>(
+            "/misura/larghezza", 10);
+
         subscription_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
             "/camera/cam_1/depth_image/points", 10, 
             std::bind(&MisuraPcNode::pointcloud_callback, this, std::placeholders::_1));
             
-        RCLCPP_INFO(this->get_logger(), "Nodo avviato: Misuratore Point Cloud (TF2 Tradizionale)");
+        RCLCPP_INFO(this->get_logger(), "Nodo avviato: Misuratore Point Cloud (Stand Link Frame)");
     }
 
 private:
     void pointcloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) 
     {
-        // ==========================================
-        // STEP 1: CERCA TRASFORMAZIONE TF2
-        // ==========================================
         geometry_msgs::msg::TransformStamped transform_stamped;
         try {
+            // [MODIFICATO] Ora trasformiamo dalla camera allo stand_link
             transform_stamped = tf_buffer_->lookupTransform(
-                "cam_1_optical_link", msg->header.frame_id, 
+                "stand_link", msg->header.frame_id, 
                 msg->header.stamp, rclcpp::Duration::from_seconds(0.1));
         } 
         catch (const tf2::TransformException & ex) {
@@ -53,24 +58,13 @@ private:
             return; 
         }
 
-        // ==========================================
-        // STEP 2: TF2 TRADIZIONALE (ROS Way)
-        // ==========================================
         sensor_msgs::msg::PointCloud2 transformed_msg;
-        // Applichiamo la rotazione direttamente sul messaggio ROS grezzo
         tf2::doTransform(*msg, transformed_msg, transform_stamped);
 
-        // ==========================================
-        // STEP 3: CONVERSIONE IN PCL
-        // ==========================================
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
         pcl::fromROSMsg(transformed_msg, *cloud);
 
-        // ==========================================
-        // STEP 4: LO SCUDO ASSOLUTO (PULIZIA)
-        // ==========================================
-        // tf2::doTransform potrebbe aver convertito gli Inf in NaN. 
-        // Li distruggiamo tutti qui, prima di ogni altra operazione.
+        // Scudo Anti-NaN
         cloud->points.erase(
             std::remove_if(cloud->points.begin(), cloud->points.end(),
                 [](const pcl::PointXYZ& p) {
@@ -78,7 +72,6 @@ private:
                 }),
             cloud->points.end()
         );
-        
         cloud->width = cloud->points.size();
         cloud->height = 1;
         cloud->is_dense = true;
@@ -86,33 +79,38 @@ private:
         if (cloud->points.empty()) return;
 
         // ==========================================
-        // STEP 5: RITAGLIO (CROPBOX)
+        // RITAGLIO (CROPBOX) AGGIORNATO
         // ==========================================
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_cropped(new pcl::PointCloud<pcl::PointXYZ>());
         pcl::CropBox<pcl::PointXYZ> crop_filter;
         crop_filter.setInputCloud(cloud);
         
-        float delta = 0.005;
-        crop_filter.setMin(Eigen::Vector4f( -0.05, -delta/2, 0.0, 1.0)); 
-        crop_filter.setMax(Eigen::Vector4f(  0.05,  delta/2, 1.0, 1.0));
+        // Imposta qui la distanza nominale d0 lungo l'asse X
+        float d0 = 0.50; // Esempio: 50 cm
+        float delta = 0.005; // 5 mm di strato
+        
+        // Limiti X (d0 +- delta/2), Y (+- 0.05), Z (+- 0.05)
+        crop_filter.setMin(Eigen::Vector4f(d0 - delta/2, -0.05, -0.05, 1.0)); 
+        crop_filter.setMax(Eigen::Vector4f(d0 + delta/2,  0.05,  0.05, 1.0));
         crop_filter.filter(*cloud_cropped);
 
         if (cloud_cropped->points.empty()) return; 
 
         // ==========================================
-        // STEP 6: APPIATTIMENTO E DEBUG PUBLISH
+        // APPIATTIMENTO (Adattato allo stand_link)
         // ==========================================
         for (auto& point : cloud_cropped->points) {
-            point.y = 0.0f; 
+            // Appiattiamo la profondità X per avere un profilo piatto sulle assi Y e Z
+            point.x = d0; 
         }
 
         sensor_msgs::msg::PointCloud2 debug_msg;
         pcl::toROSMsg(*cloud_cropped, debug_msg);
-        debug_msg.header = transformed_msg.header; // Usiamo l'header già corretto da TF2
+        debug_msg.header = transformed_msg.header;
         debug_publisher_->publish(debug_msg);
 
         // ==========================================
-        // STEP 7: CLUSTERING (RAGGRUPPAMENTO)
+        // CLUSTERING (Mantenuto invariato)
         // ==========================================
         pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>());
         tree->setInputCloud(cloud_cropped);
@@ -129,9 +127,6 @@ private:
 
         if (cluster_indices.empty()) return;
 
-        // ==========================================
-        // STEP 8: MISURA E PUBBLICAZIONE DEL CLUSTER
-        // ==========================================
         size_t max_size = 0;
         pcl::PointIndices biggest_cluster;
         
@@ -142,46 +137,54 @@ private:
             }
         }
 
-        float min_x = std::numeric_limits<float>::max();
-        float max_x = -std::numeric_limits<float>::max();
+        // ==========================================
+        // CALCOLO MISURE (Su Y e Z) E PUBBLICAZIONE
+        // ==========================================
+        float min_y = std::numeric_limits<float>::max();
+        float max_y = -std::numeric_limits<float>::max();
         float min_z = std::numeric_limits<float>::max();
         float max_z = -std::numeric_limits<float>::max();
 
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_biggest_cluster(new pcl::PointCloud<pcl::PointXYZ>());
 
         for (int index : biggest_cluster.indices) {
-            float x = cloud_cropped->points[index].x;
+            float y = cloud_cropped->points[index].y;
             float z = cloud_cropped->points[index].z;
             
             cloud_biggest_cluster->points.push_back(cloud_cropped->points[index]);
             
-            if (x < min_x) min_x = x;
-            if (x > max_x) max_x = x;
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
             if (z < min_z) min_z = z;
             if (z > max_z) max_z = z;
         }
 
-        float width = max_x - min_x;
-        float height = max_z - min_z; 
+        float width = max_y - min_y;  // Larghezza lungo asse Y
+        // float height = max_z - min_z; // Altezza (non richiesta ma disponibile)
 
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            "Layer Trovato! Punti: %zu | Larghezza (X): %.3f m | Altezza (Z): %.3f m", 
-            max_size, width, height);
+            "Layer Trovato! Punti: %zu | Larghezza (Y): %.3f m", max_size, width);
 
+        // [NUOVO] Pubblichiamo il dato float per rqt_plot
+        std_msgs::msg::Float64 width_msg;
+        width_msg.data = width;
+        measure_publisher_->publish(width_msg);
+
+        // Publish cluster pointcloud per RVIZ
         cloud_biggest_cluster->width = cloud_biggest_cluster->points.size();
         cloud_biggest_cluster->height = 1;
         cloud_biggest_cluster->is_dense = true;
 
         sensor_msgs::msg::PointCloud2 cluster_msg;
         pcl::toROSMsg(*cloud_biggest_cluster, cluster_msg);
-        cluster_msg.header = transformed_msg.header; // Usiamo l'header già corretto da TF2
-        
+        cluster_msg.header = transformed_msg.header; 
         cluster_publisher_->publish(cluster_msg);
     }
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr subscription_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr debug_publisher_; 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cluster_publisher_; 
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr measure_publisher_; // [NUOVO]
     
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
