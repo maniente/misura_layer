@@ -36,7 +36,7 @@ public:
             "/misura/larghezza", 10);
 
         subscription_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-            "/camera/cam_1/depth_image/points", 10, 
+            "/cubeeye_camera_node/points", 10, 
             std::bind(&MisuraPcNode::pointcloud_callback, this, std::placeholders::_1));
             
         RCLCPP_INFO(this->get_logger(), "Nodo avviato: Misuratore Point Cloud (Stand Link Frame)");
@@ -86,12 +86,12 @@ private:
         crop_filter.setInputCloud(cloud);
         
         // Imposta qui la distanza nominale d0 lungo l'asse X
-        float d0 = 0.50; // Esempio: 50 cm
+        float d0 = 0.1; 
         float delta = 0.005; // 5 mm di strato
         
         // Limiti X (d0 +- delta/2), Y (+- 0.05), Z (+- 0.05)
-        crop_filter.setMin(Eigen::Vector4f(d0 - delta/2, -0.05, -0.05, 1.0)); 
-        crop_filter.setMax(Eigen::Vector4f(d0 + delta/2,  0.05,  0.05, 1.0));
+        crop_filter.setMin(Eigen::Vector4f(d0 - 0.05 , - delta/2, -0.05, 1.0)); 
+        crop_filter.setMax(Eigen::Vector4f(d0 + 0.05 ,  delta/2,  0.05, 1.0));
         crop_filter.filter(*cloud_cropped);
 
         if (cloud_cropped->points.empty()) return; 
@@ -101,7 +101,7 @@ private:
         // ==========================================
         for (auto& point : cloud_cropped->points) {
             // Appiattiamo la profondità X per avere un profilo piatto sulle assi Y e Z
-            point.x = d0; 
+            point.y = 0; 
         }
 
         sensor_msgs::msg::PointCloud2 debug_msg;
@@ -118,7 +118,7 @@ private:
         std::vector<pcl::PointIndices> cluster_indices;
         pcl::EuclideanClusterExtraction<pcl::PointXYZ> ec;
         
-        ec.setClusterTolerance(0.002); 
+        ec.setClusterTolerance(0.003); 
         ec.setMinClusterSize(10);      
         ec.setMaxClusterSize(100000);
         ec.setSearchMethod(tree);
@@ -140,26 +140,26 @@ private:
         // ==========================================
         // CALCOLO MISURE (Su Y e Z) E PUBBLICAZIONE
         // ==========================================
-        float min_y = std::numeric_limits<float>::max();
-        float max_y = -std::numeric_limits<float>::max();
+        float min_x = std::numeric_limits<float>::max();
+        float max_x = -std::numeric_limits<float>::max();
         float min_z = std::numeric_limits<float>::max();
         float max_z = -std::numeric_limits<float>::max();
 
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_biggest_cluster(new pcl::PointCloud<pcl::PointXYZ>());
 
         for (int index : biggest_cluster.indices) {
-            float y = cloud_cropped->points[index].y;
+            float x = cloud_cropped->points[index].x;
             float z = cloud_cropped->points[index].z;
             
             cloud_biggest_cluster->points.push_back(cloud_cropped->points[index]);
             
-            if (y < min_y) min_y = y;
-            if (y > max_y) max_y = y;
+            if (x < min_x) min_x = x;
+            if (x > max_x) max_x = x;
             if (z < min_z) min_z = z;
             if (z > max_z) max_z = z;
         }
 
-        float width = max_y - min_y;  // Larghezza lungo asse Y
+        float width = max_x - min_x;  // Larghezza lungo asse Y
         // float height = max_z - min_z; // Altezza (non richiesta ma disponibile)
 
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 

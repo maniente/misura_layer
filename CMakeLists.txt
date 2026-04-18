@@ -40,9 +40,23 @@ ament_target_dependencies(misura_pc_node
   std_msgs
 )
 
+# --- NUOVO NODO MEDIA MOBILE ---
+add_executable(moving_average_node src/moving_average_node.cpp)
+
+ament_target_dependencies(moving_average_node
+  rclcpp
+  std_msgs
+)
+
+# Aggiorna l'installazione per includere entrambi gli eseguibili!
 install(TARGETS
   misura_pc_node
+  moving_average_node
   DESTINATION lib/${PROJECT_NAME}
+)
+
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME}
 )
 
 ament_package()
