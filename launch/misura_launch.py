@@ -26,7 +26,7 @@ def generate_launch_description():
             package='tf2_ros',
             executable='static_transform_publisher',
             name='tf_parte_rotante_to_cameralink',
-            arguments=['--x', '0.06335', '--y', '0.0', '--z', '-0.00545', '--roll', '0', '--pitch', '1.5708', '--yaw', '0', '--frame-id', 'parte_rotante_link', '--child-frame-id', 'camera_link']
+            arguments=['--x', '0.06335', '--y', '-0.005', '--z', '-0.00545', '--roll', '0', '--pitch', '1.5708', '--yaw', '0', '--frame-id', 'parte_rotante_link', '--child-frame-id', 'camera_link']
         ),
 
         # 4. Camera Link -> Camera Optical Frame (Rotazione ottica standard)
