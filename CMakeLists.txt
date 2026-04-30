@@ -20,37 +20,42 @@ find_package(std_msgs REQUIRED)
 
 find_package(PCL REQUIRED COMPONENTS common filters segmentation search kdtree)
 
-add_executable(misura_pc_node src/misura_pc_node.cpp)
+# --- 1. NODO ORIGINALE (MISURA COMPLETA) ---
+# Commentato per non farlo partire/compilare
+# add_executable(misura_pc_node src/misura_pc_node.cpp)
+# target_include_directories(misura_pc_node PUBLIC ${PCL_INCLUDE_DIRS})
+# target_link_libraries(misura_pc_node ${PCL_LIBRARIES})
+# ament_target_dependencies(misura_pc_node
+#   rclcpp sensor_msgs geometry_msgs tf2_ros tf2_sensor_msgs pcl_conversions std_msgs
+# )
 
-target_include_directories(misura_pc_node PUBLIC
-  ${PCL_INCLUDE_DIRS}
+# --- 2. NODO ACQUISIZIONE E ROI ---
+add_executable(data_acquisition_node src/data_acquisition_node.cpp)
+target_include_directories(data_acquisition_node PUBLIC ${PCL_INCLUDE_DIRS})
+target_link_libraries(data_acquisition_node ${PCL_LIBRARIES})
+ament_target_dependencies(data_acquisition_node 
+  rclcpp sensor_msgs geometry_msgs tf2_ros tf2_sensor_msgs pcl_conversions
 )
 
-target_link_libraries(misura_pc_node
-  ${PCL_LIBRARIES}
+# --- 3. NODO ELABORAZIONE / FITTING PROFILO ---
+add_executable(profile_measurement_node src/profile_measurement_node.cpp)
+target_include_directories(profile_measurement_node PUBLIC ${PCL_INCLUDE_DIRS})
+target_link_libraries(profile_measurement_node ${PCL_LIBRARIES})
+ament_target_dependencies(profile_measurement_node 
+  rclcpp sensor_msgs std_msgs pcl_conversions
 )
 
-ament_target_dependencies(misura_pc_node
-  rclcpp
-  sensor_msgs
-  geometry_msgs
-  tf2_ros
-  tf2_sensor_msgs
-  pcl_conversions
-  std_msgs
-)
-
-# --- NUOVO NODO MEDIA MOBILE ---
+# --- 4. NODO MEDIA MOBILE ---
 add_executable(moving_average_node src/moving_average_node.cpp)
-
 ament_target_dependencies(moving_average_node
-  rclcpp
-  std_msgs
+  rclcpp std_msgs
 )
 
-# Aggiorna l'installazione per includere entrambi gli eseguibili!
+# Raggruppiamo tutte le installazioni in un solo comando
 install(TARGETS
-  misura_pc_node
+  # misura_pc_node
+  data_acquisition_node
+  profile_measurement_node
   moving_average_node
   DESTINATION lib/${PROJECT_NAME}
 )

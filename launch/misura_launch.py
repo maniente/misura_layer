@@ -37,23 +37,35 @@ def generate_launch_description():
             # ATTENZIONE: Assicurati che questo child-frame-id coincida con quello che 
             # pubblichi in Gazebo o usi nel nodo C++. Se nel nodo usavi 'cam_1_optical_link', 
             # cambialo qui in 'cam_1_optical_link' invece di 'camera_optical_frame'.
-            #arguments=['--x', '0', '--y', '0', '--z', '0', '--roll', '-1.5708', '--pitch', '0', '--yaw', '-1.5708', '--frame-id', 'camera_link', '--child-frame-id', 'pcl']
             arguments=['--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0', '--frame-id', 'camera_link', '--child-frame-id', 'pcl']
         ),
 
-        # 5. IL NOSTRO NODO C++ DI MISURAZIONE
+        # 5. NODO ACQUISIZIONE (Estrazione ROI e appiattimento)
         Node(
             package='misura_layer',
-            executable='misura_pc_node',
-            name='misura_pc_node',
-            output='screen' # Fa in modo che i messaggi RCLCPP_INFO appaiano nel terminale
+            executable='data_acquisition_node',
+            name='data_acquisition_node',
+            output='screen'
+        ),
+        
+        #6. NODO ELABORAZIONE (Voxel e/o Fitting)
+        Node(
+            package='misura_layer',
+            executable='profile_measurement_node',
+            name='profile_measurement_node',
+            output='screen',
+            remappings=[
+                # SINTASSI: ('topic_hardcodato_nel_cpp', 'nuovo_topic_reale')
+                # Esempio: se vuoi che ascolti "/sensore_nuovo/roi", cambia la seconda stringa
+                ('/misura/flattened_roi', '/misura/flattened_roi')
+            ]
         ),
 
-        # 6. NUOVO NODO FILTRO MEDIA
+        # 7. NODO FILTRO MEDIA (Media mobile)
         Node(
             package='misura_layer',
             executable='moving_average_node',
             name='moving_average_node',
             output='screen'
-        )
+        ),
     ])
