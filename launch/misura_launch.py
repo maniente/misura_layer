@@ -45,7 +45,10 @@ def generate_launch_description():
             package='misura_layer',
             executable='data_acquisition_node',
             name='data_acquisition_node',
-            output='screen'
+            output='screen',
+            remappings=[
+                ('/cubeeye_camera_node/points', '/camera/camera/depth/color/points')
+            ]
         ),
         
         #6. NODO ELABORAZIONE (Voxel e/o Fitting)
