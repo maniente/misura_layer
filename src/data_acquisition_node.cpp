@@ -26,10 +26,10 @@ public:
             "/misura/flattened_roi", 10);
 
         subscription_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-            "/cubeeye_camera_node/points", 10, 
+            "/camera/camera/depth/color/points", 10, 
             std::bind(&DataAcquisitionNode::pointcloud_callback, this, std::placeholders::_1));
             
-        RCLCPP_INFO(this->get_logger(), "[Acquisizione] Nodo Avviato: Estrazione e Appiattimento ROI veloce");
+        RCLCPP_INFO(this->get_logger(), "[Acquisizione] Nodo Avviato: Estrazione e Appiattimento ROI veloce (frame ugello_link)");
     }
 
 private:
@@ -43,11 +43,11 @@ private:
         geometry_msgs::msg::TransformStamped transform_stamped;
         try {
             transform_stamped = tf_buffer_->lookupTransform(
-                "stand_link", msg->header.frame_id, 
+                "ugello_link", msg->header.frame_id, 
                 msg->header.stamp, rclcpp::Duration::from_seconds(0.1));
         } 
         catch (const tf2::TransformException & ex) {
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "Attesa TF...");
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "Attesa TF ugello_link...");
             return; 
         }
 
@@ -69,11 +69,11 @@ private:
         pcl::CropBox<pcl::PointXYZ> crop_filter;
         crop_filter.setInputCloud(cloud_transformed);
         
-        float d0 = 0.1; 
-        float delta = 0.002; 
+        float d0 = 0.05; 
+        float delta =  0.01; 
         float rsezione = 0.05;
-        crop_filter.setMin(Eigen::Vector4f( d0 - delta/2, - rsezione, -1.0, 1.0)); 
-        crop_filter.setMax(Eigen::Vector4f( d0 + delta/2, rsezione ,  1.0, 1.0));
+        crop_filter.setMin(Eigen::Vector4f( d0 - delta/2, - rsezione, -0.05, 1.0)); 
+        crop_filter.setMax(Eigen::Vector4f( d0 + delta/2, rsezione ,  0.05, 1.0));
         crop_filter.filter(*cloud_cropped);
 
         if (cloud_cropped->points.empty()) return; 
@@ -101,7 +101,7 @@ private:
         // Pubblicazione
         sensor_msgs::msg::PointCloud2 roi_msg;
         pcl::toROSMsg(*cloud_cropped, roi_msg);
-        roi_msg.header.frame_id = "stand_link";
+        roi_msg.header.frame_id = "ugello_link";
         roi_msg.header.stamp = msg->header.stamp;
         roi_publisher_->publish(roi_msg);
 
