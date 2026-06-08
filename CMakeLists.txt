@@ -15,6 +15,8 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
+find_package(tf2_eigen REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(std_msgs REQUIRED)
 
@@ -34,7 +36,7 @@ add_executable(data_acquisition_node src/data_acquisition_node.cpp)
 target_include_directories(data_acquisition_node PUBLIC ${PCL_INCLUDE_DIRS})
 target_link_libraries(data_acquisition_node ${PCL_LIBRARIES})
 ament_target_dependencies(data_acquisition_node 
-  rclcpp sensor_msgs geometry_msgs tf2_ros tf2_sensor_msgs pcl_conversions
+  rclcpp sensor_msgs geometry_msgs tf2_ros tf2_sensor_msgs tf2_geometry_msgs tf2_eigen pcl_conversions
 )
 
 # --- 3. NODO ELABORAZIONE / FITTING PROFILO ---

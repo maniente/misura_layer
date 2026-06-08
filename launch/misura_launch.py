@@ -1,9 +1,19 @@
 import os
 from launch import LaunchDescription
 from launch_ros.actions import Node
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
 
 def generate_launch_description():
+    use_sim_time = LaunchConfiguration('use_sim_time')
+    
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'use_sim_time',
+            default_value='false',
+            description='Use simulation (Gazebo/rosbag) clock if true'
+        ),
+        
         
         # 1. ugello -> Camera link
         Node(
@@ -18,7 +28,8 @@ def generate_launch_description():
             package='misura_layer',
             executable='data_acquisition_node',
             name='data_acquisition_node',
-            output='screen'
+            output='screen',
+            parameters=[{'use_sim_time': use_sim_time}]
         ),
         
         # 3. NODO ELABORAZIONE (Voxel e/o Fitting)
@@ -27,6 +38,7 @@ def generate_launch_description():
             executable='profile_measurement_node',
             name='profile_measurement_node',
             output='screen',
+            parameters=[{'use_sim_time': use_sim_time}],
             remappings=[
                 # SINTASSI: ('topic_hardcodato_nel_cpp', 'nuovo_topic_reale')
                 # Esempio: se vuoi che ascolti "/sensore_nuovo/roi", cambia la seconda stringa
@@ -39,6 +51,7 @@ def generate_launch_description():
             package='misura_layer',
             executable='moving_average_node',
             name='moving_average_node',
-            output='screen'
+            output='screen',
+            parameters=[{'use_sim_time': use_sim_time}]
         ),
     ])

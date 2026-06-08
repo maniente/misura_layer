@@ -17,7 +17,7 @@ public:
     ProfileMeasurementNode() : Node("profile_measurement_node")
     {
         // Parametro per la soglia statica
-        this->declare_parameter<double>("deriv_threshold", 2.0);
+        this->declare_parameter<double>("deriv_threshold", 1.3);
         this->declare_parameter<int>("dstep", 2);
         // Stabilizzazione: pesatura e soglia salto massimo
         this->declare_parameter<double>("ema_alpha", 0.5);
@@ -33,6 +33,7 @@ public:
         measure_publisher_ = this->create_publisher<std_msgs::msg::Float64>(
             "/misura/larghezza", 10);
             
+        /*
         voxel_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
             "/debug/voxelized_roi", 10);
 
@@ -46,8 +47,12 @@ public:
         derivative_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/derivative", 10);
 
         // <-- PUBLISHER PER I FEATURE POINTS (I Bordi trovati)
-        feature_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/feature_points", 10);
+        // feature_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/feature_points", 10);
         secondary_peaks_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/secondary_peaks", 10);
+        */
+
+        // Un-commented as requested
+        feature_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/feature_points", 10);
 
         RCLCPP_INFO(this->get_logger(), "[Elaborazione] Nodo Avviato: Ricerca Feature Points e Misura tra Punti");
     }
@@ -56,6 +61,7 @@ private:
     void roi_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) 
     {
         auto start_time = std::chrono::high_resolution_clock::now();
+        (void)start_time;
 
         auto make_point = [](float x, float y, float z) {
             pcl::PointXYZ p;
@@ -77,10 +83,12 @@ private:
 
         if (cloud->points.size() < 3) return;
 
+        /*
         sensor_msgs::msg::PointCloud2 voxel_msg;
         pcl::toROSMsg(*cloud, voxel_msg);
         voxel_msg.header = msg->header;
         voxel_publisher_->publish(voxel_msg);
+        */
 
         // 2. RICOSTRUZIONE DEL PROFILO
         float min_y = std::numeric_limits<float>::max();
@@ -145,14 +153,14 @@ private:
         // ==========================================
         // 3. ESTRAZIONE FEATURE POINTS E MISURAZIONE
         // ==========================================
-        std_msgs::msg::Float64MultiArray density_msg;
+        // std_msgs::msg::Float64MultiArray density_msg;
         std::vector<double> diffs(num_bins, 0.0);
 
         // Calcolo derivata STABILE 
         int d_step = this->get_parameter("dstep").as_int(); // Guarda 2 mm a destra e 2 mm a sinistra (aumenta il gap tra rumore e curvatura reale)
 
         for (int i = 0; i < num_bins; ++i) {
-            density_msg.data.push_back(static_cast<double>(count_z[i]));
+            // density_msg.data.push_back(static_cast<double>(count_z[i]));
             
             // Verifichiamo di avere spazio ai lati e che non ci siano buchi
             if (i >= d_step && i < num_bins - d_step && 
@@ -196,11 +204,12 @@ private:
         // --- SOGLIA STATICA ---
         double threshold = this->get_parameter("deriv_threshold").as_double();
 
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-            "[Threshold] Soglia Statica: %.2f", 
-            threshold);
+        // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+        //     "[Threshold] Soglia Statica: %.2f", 
+        //     threshold);
 
         double max_valley_width_mm = this->get_parameter("max_valley_width_mm").as_double();
+        (void)max_valley_width_mm;
         
         int max_deriv_idx = -1;
         int min_deriv_idx = -1;
@@ -217,9 +226,9 @@ private:
             }
         }
         if (right_p1_idx != -1) {
-             RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500,
-                    "[Debug Right] val:%.1f", 
-                   (diffs[right_p1_idx]));
+             // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+             //        "[Debug Right] val:%.1f", 
+             //       (diffs[right_p1_idx]));
         }
 
         if (right_p1_idx != -1) {
@@ -279,7 +288,7 @@ private:
             } else {
             */
                 min_deriv_idx = right_p1_idx;
-                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[DX] Using P1 peak at idx %d", min_deriv_idx);
+                // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[DX] Using P1 peak at idx %d", min_deriv_idx);
             /*
             }
             */
@@ -306,9 +315,9 @@ private:
         }
 
         if (left_p1_idx != -1) {
-             RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500,
-                    "[Debug Left] val:%.1f", 
-                   (diffs[left_p1_idx]));
+             // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500,
+             //        "[Debug Left] val:%.1f", 
+             //       (diffs[left_p1_idx]));
         }
 
         if (left_p1_idx != -1) {
@@ -369,7 +378,7 @@ private:
             } else {
             */
                 max_deriv_idx = left_p1_idx;
-                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[SX] Using P1 peak at idx %d", max_deriv_idx);
+                // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[SX] Using P1 peak at idx %d", max_deriv_idx);
             /*
             }
             */
@@ -385,12 +394,12 @@ private:
                     break;
                 }
             }
-            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[SX] Density shift: %d -> %d", old_idx, max_deriv_idx);
+            // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[SX] Density shift: %d -> %d", old_idx, max_deriv_idx);
         }
 
         // Fallback: se nessun picco è stato trovato (es. profilo dritto), usiamo i punti estremi
         if (min_deriv_idx == -1) {
-            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[DX] Search FAILED, using fallback edge detection");
+            // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[DX] Search FAILED, using fallback edge detection");
             for (int i = num_bins - 1; i >= center_idx; --i) {
                 if (smooth_z[i] != -1000.0 && count_z[i] > density_thresh) {
                     min_deriv_idx = i;
@@ -400,7 +409,7 @@ private:
         }
 
         if (max_deriv_idx == -1) {
-            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[SX] Search FAILED, using fallback edge detection");
+            // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "[SX] Search FAILED, using fallback edge detection");
             for (int i = 0; i <= center_idx; ++i) {
                 if (smooth_z[i] != -1000.0 && count_z[i] > density_thresh) {
                     max_deriv_idx = i;
@@ -439,20 +448,20 @@ private:
                 // Outlier Rejection (Validation Gate)
                 bool jump_too_large = false;
                 if (std::abs(raw_y_left - prev_y_left_) > max_jump_m) {
-                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500, 
-                        "Bordo SX salto eccessivo: %.1f mm. Misura rifiutata.", std::abs(raw_y_left - prev_y_left_) * 1000.0);
+                    // RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500, 
+                    //     "Bordo SX salto eccessivo: %.1f mm. Misura rifiutata.", std::abs(raw_y_left - prev_y_left_) * 1000.0);
                     jump_too_large = true;
                 }
                 if (std::abs(raw_y_right - prev_y_right_) > max_jump_m) {
-                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500, 
-                        "Bordo DX salto eccessivo: %.1f mm. Misura rifiutata.", std::abs(raw_y_right - prev_y_right_) * 1000.0);
+                    // RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 500, 
+                    //     "Bordo DX salto eccessivo: %.1f mm. Misura rifiutata.", std::abs(raw_y_right - prev_y_right_) * 1000.0);
                     jump_too_large = true;
                 }
 
                 if (jump_too_large) {
                     rejected_frames_++;
                     if (rejected_frames_ > 15) { // Reset tracker if tracking is lost completely (~1 sec)
-                        RCLCPP_WARN(this->get_logger(), "Troppi frame rifiutati consecutivamente. Reset del tracker in corso.");
+                        // RCLCPP_WARN(this->get_logger(), "Troppi frame rifiutati consecutivamente. Reset del tracker in corso.");
                         first_measurement_ = true;
                     }
                 } else {
@@ -484,14 +493,15 @@ private:
                     width_msg.data = final_width_mm;
                     measure_publisher_->publish(width_msg);
 
-                    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-                        "[Misurazione] Bordo SX: %.1f mm | Bordo DX: %.1f mm | Larghezza: %f mm", 
-                        y_left * 1000.0, y_right * 1000.0, final_width_mm);
+                    // RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+                    //     "[Misurazione] Bordo SX: %.1f mm | Bordo DX: %.1f mm | Larghezza: %f mm", 
+                    //     y_left * 1000.0, y_right * 1000.0, final_width_mm);
                 }
             }
         }
 
 
+        /*
         density_pub_->publish(density_msg);
         
         pcl::PointCloud<pcl::PointXYZ>::Ptr deriv_cloud(new pcl::PointCloud<pcl::PointXYZ>());
@@ -506,12 +516,15 @@ private:
         deriv_cloud_msg.header = msg->header;
         derivative_pub_->publish(deriv_cloud_msg);
         
-        // Pubblicazione Feature Points per RViz
+        */
+
+        // Pubblicazione Feature Points per RViz (Riabilitato)
         sensor_msgs::msg::PointCloud2 feature_msg;
         pcl::toROSMsg(*feature_cloud, feature_msg);
         feature_msg.header = msg->header;
         feature_publisher_->publish(feature_msg);
 
+        /*
         // Pubblicazione Secondary Peaks per RViz e Plotter
         pcl::PointCloud<pcl::PointXYZ>::Ptr secondary_peaks_cloud(new pcl::PointCloud<pcl::PointXYZ>());
         // Inseriamo i punti per la visualizzazione (se trovati, altrimenti la cloud resta vuota)
@@ -568,10 +581,12 @@ private:
             slice_msg.header = msg->header;
             slice_publisher_->publish(slice_msg);
         }
+        */
     }
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr subscription_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr measure_publisher_;
+    /*
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr voxel_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr curve_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr slice_publisher_;
@@ -580,8 +595,10 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr derivative_pub_;
     
     // Puntatore per i Feature Points e Secondary Peaks
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr feature_publisher_;
+    // rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr feature_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr secondary_peaks_publisher_;
+    */
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr feature_publisher_;
 
     // Variabili di stato per la stabilizzazione (EMA)
     bool first_measurement_ = true;
