@@ -23,11 +23,11 @@ def generate_launch_description():
             arguments=['--x', '0.1', '--y', '0.0175', '--z', '0.27', '--roll', '0', '--pitch', '1.5708', '--yaw', '0', '--frame-id', 'ugello_link', '--child-frame-id', 'camera_link']
         ),
 
-        # 2. NODO ACQUISIZIONE (Estrazione ROI e appiattimento)
+        # 2. NODO TRACKING E ACQUISIZIONE (Inseguimento e ROI)
         Node(
             package='misura_layer',
-            executable='data_acquisition_node',
-            name='data_acquisition_node',
+            executable='layer_tangent_tracker_node',
+            name='layer_tangent_tracker_node',
             output='screen',
             parameters=[{'use_sim_time': use_sim_time}]
         ),

@@ -61,7 +61,13 @@ private:
     void roi_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) 
     {
         auto start_time = std::chrono::high_resolution_clock::now();
-        (void)start_time;
+        callback_count_++;
+        auto t_read = start_time;
+        auto t_voxel = start_time;
+        auto t_binning = start_time;
+        auto t_deriv = start_time;
+        auto t_features = start_time;
+        auto t_measure = start_time;
 
         auto make_point = [](float x, float y, float z) {
             pcl::PointXYZ p;
@@ -71,8 +77,13 @@ private:
 
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_in(new pcl::PointCloud<pcl::PointXYZ>());
         pcl::fromROSMsg(*msg, *cloud_in);
+        t_read = std::chrono::high_resolution_clock::now();
 
-        if (cloud_in->points.size() < 3) return;
+        if (cloud_in->points.size() < 3) {
+            early_return_points_++;
+            check_print_profile_diagnostics();
+            return;
+        }
 
         // 1. FILTRO VOXEL GRID
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
@@ -80,8 +91,13 @@ private:
         voxel_filter.setInputCloud(cloud_in);
         voxel_filter.setLeafSize(0.0005f, 0.0005f, 0.0005f);
         voxel_filter.filter(*cloud);
+        t_voxel = std::chrono::high_resolution_clock::now();
 
-        if (cloud->points.size() < 3) return;
+        if (cloud->points.size() < 3) {
+            early_return_points_++;
+            check_print_profile_diagnostics();
+            return;
+        }
 
         /*
         sensor_msgs::msg::PointCloud2 voxel_msg;
@@ -149,6 +165,7 @@ private:
                 smooth_z[i] = sum / count;
             }
         }
+        t_binning = std::chrono::high_resolution_clock::now();
 
         // ==========================================
         // 3. ESTRAZIONE FEATURE POINTS E MISURAZIONE
@@ -194,6 +211,7 @@ private:
             smooth_diffs_final[i] = sum / (2.0 * filter_w + 1.0);
         }
         diffs = smooth_diffs_final; // Usiamo la derivata ultra-filtrata per la ricerca dei picchi
+        t_deriv = std::chrono::high_resolution_clock::now();
 
 
         // Troviamo l'indice che corrisponde esattamente al centro fisico (Y = 0.0)
@@ -418,6 +436,8 @@ private:
             }
         }
 
+        t_features = std::chrono::high_resolution_clock::now();
+
         // Creazione Nuvola dei Feature Points e Calcolo Larghezza
         pcl::PointCloud<pcl::PointXYZ>::Ptr feature_cloud(new pcl::PointCloud<pcl::PointXYZ>());
         
@@ -459,12 +479,14 @@ private:
                 }
 
                 if (jump_too_large) {
+                    early_return_jump_++;
                     rejected_frames_++;
                     if (rejected_frames_ > 15) { // Reset tracker if tracking is lost completely (~1 sec)
                         // RCLCPP_WARN(this->get_logger(), "Troppi frame rifiutati consecutivamente. Reset del tracker in corso.");
                         first_measurement_ = true;
                     }
                 } else {
+                    publish_count_++;
                     rejected_frames_ = 0; // Reset consecutive glitch counter
                     
                     // EMA Smoothing
@@ -497,8 +519,13 @@ private:
                     //     "[Misurazione] Bordo SX: %.1f mm | Bordo DX: %.1f mm | Larghezza: %f mm", 
                     //     y_left * 1000.0, y_right * 1000.0, final_width_mm);
                 }
+            } else {
+                early_return_points_++;
             }
+        } else {
+            early_return_points_++;
         }
+        t_measure = std::chrono::high_resolution_clock::now();
 
 
         /*
@@ -582,6 +609,27 @@ private:
             slice_publisher_->publish(slice_msg);
         }
         */
+        auto t_end = std::chrono::high_resolution_clock::now();
+        double ms_read = std::chrono::duration<double, std::milli>(t_read - start_time).count();
+        double ms_voxel = std::chrono::duration<double, std::milli>(t_voxel - t_read).count();
+        double ms_binning = std::chrono::duration<double, std::milli>(t_binning - t_voxel).count();
+        double ms_deriv = std::chrono::duration<double, std::milli>(t_deriv - t_binning).count();
+        double ms_features = std::chrono::duration<double, std::milli>(t_features - t_deriv).count();
+        double ms_measure = std::chrono::duration<double, std::milli>(t_measure - t_features).count();
+        double ms_pub = std::chrono::duration<double, std::milli>(t_end - t_measure).count();
+        double ms_total = std::chrono::duration<double, std::milli>(t_end - start_time).count();
+
+        double total_pipeline_latency_ms = (this->now() - msg->header.stamp).seconds() * 1000.0;
+
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            "[Profilo Profiling (ms)] Total: %.2f | Read: %.2f | Voxel: %.2f | Binning: %.2f | Deriv: %.2f | Features: %.2f | Measure: %.2f | Pub: %.2f | Pts: %zu",
+            ms_total, ms_read, ms_voxel, ms_binning, ms_deriv, ms_features, ms_measure, ms_pub, cloud_in->points.size());
+
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            "[PIPELINE LATENCY] Total workflow time (Seed calculation to Measure publish): %.2f ms",
+            total_pipeline_latency_ms);
+
+        check_print_profile_diagnostics();
     }
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr subscription_;
@@ -607,6 +655,23 @@ private:
     double prev_y_right_ = 0.0;
     double prev_z_left_ = 0.0;
     double prev_z_right_ = 0.0;
+
+    int callback_count_ = 0;
+    int publish_count_ = 0;
+    int early_return_points_ = 0;
+    int early_return_jump_ = 0;
+
+    void check_print_profile_diagnostics() {
+        if (callback_count_ >= 15) {
+            RCLCPP_INFO(this->get_logger(),
+                "[PROFILE FPS DIAGNOSTIC] Received: %d | Published: %d | Rejected (Too Few Points): %d | Rejected (Jump Too Large): %d",
+                callback_count_, publish_count_, early_return_points_, early_return_jump_);
+            callback_count_ = 0;
+            publish_count_ = 0;
+            early_return_points_ = 0;
+            early_return_jump_ = 0;
+        }
+    }
 };
 
 int main(int argc, char * argv[])

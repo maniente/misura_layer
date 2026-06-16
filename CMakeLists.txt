@@ -13,12 +13,16 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(cv_bridge REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(OpenCV REQUIRED)
 
 find_package(PCL REQUIRED COMPONENTS common filters segmentation search kdtree)
 
@@ -31,12 +35,19 @@ find_package(PCL REQUIRED COMPONENTS common filters segmentation search kdtree)
 #   rclcpp sensor_msgs geometry_msgs tf2_ros tf2_sensor_msgs pcl_conversions std_msgs
 # )
 
-# --- 2. NODO ACQUISIZIONE E ROI ---
-add_executable(data_acquisition_node src/data_acquisition_node.cpp)
-target_include_directories(data_acquisition_node PUBLIC ${PCL_INCLUDE_DIRS})
-target_link_libraries(data_acquisition_node ${PCL_LIBRARIES})
-ament_target_dependencies(data_acquisition_node 
-  rclcpp sensor_msgs geometry_msgs tf2_ros tf2_sensor_msgs tf2_geometry_msgs tf2_eigen pcl_conversions
+# --- 2. NODO TRACKING E ACQUISIZIONE ---
+add_executable(layer_tangent_tracker_node src/layer_tangent_tracker_node.cpp)
+target_include_directories(layer_tangent_tracker_node PUBLIC ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(layer_tangent_tracker_node ${OpenCV_LIBRARIES})
+ament_target_dependencies(layer_tangent_tracker_node
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  nav_msgs
+  cv_bridge
+  tf2
+  tf2_geometry_msgs
+  tf2_ros
 )
 
 # --- 3. NODO ELABORAZIONE / FITTING PROFILO ---
@@ -56,7 +67,7 @@ ament_target_dependencies(moving_average_node
 # Raggruppiamo tutte le installazioni in un solo comando
 install(TARGETS
   # misura_pc_node
-  data_acquisition_node
+  layer_tangent_tracker_node
   profile_measurement_node
   moving_average_node
   DESTINATION lib/${PROJECT_NAME}

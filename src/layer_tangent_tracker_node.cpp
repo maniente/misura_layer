@@ -1,0 +1,1169 @@
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
+#include <nav_msgs/msg/path.hpp>
+#include <chrono>
+#include <cv_bridge/cv_bridge.h>
+#include <opencv2/opencv.hpp>
+#include <opencv2/ximgproc.hpp>
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2/LinearMath/Vector3.h>
+#include <tf2/LinearMath/Matrix3x3.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
+struct Point2D {
+    double u;
+    double v;
+};
+
+// Fit a 2D line to points[start...end] (inclusive). Returns the fit error.
+double fit_line_2d(const std::vector<Point2D>& points, int start, int end, Point2D& dir, Point2D& centroid) {
+    int n = end - start + 1;
+    if (n < 2) {
+        dir = {1.0, 0.0};
+        centroid = points[start];
+        return 0.0;
+    }
+    double sum_u = 0.0, sum_v = 0.0;
+    for (int i = start; i <= end; ++i) {
+        sum_u += points[i].u;
+        sum_v += points[i].v;
+    }
+    centroid.u = sum_u / n;
+    centroid.v = sum_v / n;
+
+    double cov_uu = 0.0, cov_uv = 0.0, cov_vv = 0.0;
+    for (int i = start; i <= end; ++i) {
+        double du = points[i].u - centroid.u;
+        double dv = points[i].v - centroid.v;
+        cov_uu += du * du;
+        cov_uv += du * dv;
+        cov_vv += dv * dv;
+    }
+    cov_uu /= n;
+    cov_uv /= n;
+    cov_vv /= n;
+
+    double trace = cov_uu + cov_vv;
+    double det = cov_uu * cov_vv - cov_uv * cov_uv;
+    double gap = std::sqrt(std::max(0.0, trace * trace - 4.0 * det));
+    double lambda1 = (trace + gap) / 2.0;
+    double lambda2 = (trace - gap) / 2.0;
+
+    if (std::abs(cov_uv) > 1e-9) {
+        dir.u = cov_uv;
+        dir.v = lambda1 - cov_uu;
+        double len = std::sqrt(dir.u * dir.u + dir.v * dir.v);
+        if (len > 1e-9) {
+            dir.u /= len;
+            dir.v /= len;
+        } else {
+            dir = {1.0, 0.0};
+        }
+    } else {
+        if (cov_uu > cov_vv) {
+            dir = {1.0, 0.0};
+        } else {
+            dir = {0.0, 1.0};
+        }
+    }
+
+    return n * lambda2;
+}
+
+// Fit a 2D circle to points[start...end] (inclusive). Returns the fit error.
+double fit_circle_2d(const std::vector<Point2D>& points, int start, int end, Point2D& center, double& radius) {
+    int n = end - start + 1;
+    if (n < 3) {
+        center = points[start];
+        radius = 0.0;
+        return 1e9;
+    }
+
+    cv::Mat A(n, 3, CV_64FC1);
+    cv::Mat B(n, 1, CV_64FC1);
+
+    for (int i = start; i <= end; ++i) {
+        int idx = i - start;
+        double u = points[i].u;
+        double v = points[i].v;
+        A.at<double>(idx, 0) = u;
+        A.at<double>(idx, 1) = v;
+        A.at<double>(idx, 2) = 1.0;
+        B.at<double>(idx, 0) = u * u + v * v;
+    }
+
+    cv::Mat X;
+    bool solved = cv::solve(A, B, X, cv::DECOMP_SVD);
+    if (!solved) {
+        center = points[start];
+        radius = 0.0;
+        return 1e9;
+    }
+
+    double x1 = X.at<double>(0, 0);
+    double x2 = X.at<double>(1, 0);
+    double x3 = X.at<double>(2, 0);
+
+    center.u = x1 / 2.0;
+    center.v = x2 / 2.0;
+    double rad_sq = x3 + center.u * center.u + center.v * center.v;
+    if (rad_sq <= 0.0) {
+        center = points[start];
+        radius = 0.0;
+        return 1e9;
+    }
+    radius = std::sqrt(rad_sq);
+
+    if (radius < 0.005 || radius > 5.0) {
+        return 1e9;
+    }
+
+    double sum_err = 0.0;
+    for (int i = start; i <= end; ++i) {
+        double du = points[i].u - center.u;
+        double dv = points[i].v - center.v;
+        double dist = std::sqrt(du * du + dv * dv);
+        double diff = dist - radius;
+        sum_err += diff * diff;
+    }
+
+    return sum_err;
+}
+
+class LayerTangentTrackerNode : public rclcpp::Node
+{
+public:
+    LayerTangentTrackerNode() : Node("layer_tangent_tracker")
+    {
+        // 1. Declare Parameters
+        this->declare_parameter("fx", 253.0);
+        this->declare_parameter("fy", 253.0);
+        this->declare_parameter("cx", 240.0);
+        this->declare_parameter("cy", 135.0);
+        
+        this->declare_parameter("target_distance_m", 0.03);
+        this->declare_parameter("depth_tolerance_m", 0.003);
+        
+        this->declare_parameter("visualize_distance_m", 0.08);
+        this->declare_parameter("line_tolerance_m", 0.004);
+        this->declare_parameter("polyline_step_m", 0.005);
+        
+        // Placeholder per user request
+        this->declare_parameter("nozzle_x", 0.02);
+        this->declare_parameter("nozzle_y", 0.105);
+        this->declare_parameter("nozzle_z", 0.27);
+        
+        // Seed Point search parameters
+        this->declare_parameter("nozzle_radius_m", 0.02);
+        this->declare_parameter("seed_search_margin_m", 0.005);
+        this->declare_parameter("search_half_y", 1); // 1 = top half (y<0), -1 = bottom half (y>0), 0 = full circle
+        this->declare_parameter("fixed_seed_angle_deg",-1.0);
+        this->declare_parameter("seed_max_depth_offset_m", 0.005);
+
+        // Slice extraction parameters
+        this->declare_parameter("slice_thickness_m", 0.001);
+        this->declare_parameter("slice_width_m", 0.035);
+        this->declare_parameter("slice_height_m", 0.05);
+
+        // 2. Setup Subscriptions & Publishers
+        rclcpp::QoS qos = rclcpp::SensorDataQoS();
+        depth_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
+            "/camera/reconstructed_depth/image_raw", qos,
+            std::bind(&LayerTangentTrackerNode::depth_callback, this, std::placeholders::_1)
+        );
+
+        pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("/printer/layer_target_pose", 10);
+        nozzle_pub_ = this->create_publisher<geometry_msgs::msg::PointStamped>("/printer/nozzle_point", 10);
+        centerline_pub_ = this->create_publisher<nav_msgs::msg::Path>("/printer/centerline", 10);
+        approx_path_pub_ = this->create_publisher<nav_msgs::msg::Path>("/printer/approximated_path", 10);
+        
+        real_nozzle_pub_ = this->create_publisher<geometry_msgs::msg::PointStamped>("/debug/real_nozzle_center", 10);
+        search_area_pub_ = this->create_publisher<nav_msgs::msg::Path>("/debug/search_area", 10);
+        
+        roi_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/misura/flattened_roi", 10);
+
+        tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+        tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+        tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+
+        RCLCPP_INFO(this->get_logger(), "Layer Tangent Tracker Node started with Unified Slice Extraction.");
+    }
+
+private:
+    void depth_callback(const sensor_msgs::msg::Image::SharedPtr msg)
+    {
+        auto t_start = std::chrono::high_resolution_clock::now();
+        rclcpp::Time t_start_ros = this->now();
+
+        callback_count_++;
+
+        // RAII helper to reset memory on early returns (e.g. tracking failure)
+        struct RAII_Cleanup {
+            bool& success;
+            bool& has_last_t;
+            bool& has_last_s;
+            RAII_Cleanup(bool& s, bool& ht, bool& hs) : success(s), has_last_t(ht), has_last_s(hs) {}
+            ~RAII_Cleanup() {
+                if (!success) {
+                    has_last_t = false;
+                    has_last_s = false;
+                }
+            }
+        };
+        bool tracking_success = false;
+        RAII_Cleanup cleanup(tracking_success, has_last_tangent_, has_last_seed_angle_);
+
+        // Retrieve dynamic parameters
+        double fx = this->get_parameter("fx").as_double();
+        double fy = this->get_parameter("fy").as_double();
+        double cx = this->get_parameter("cx").as_double();
+        double cy = this->get_parameter("cy").as_double();
+        double target_distance_m = this->get_parameter("target_distance_m").as_double();
+        double depth_tolerance_m = this->get_parameter("depth_tolerance_m").as_double();
+        double nozzle_x = this->get_parameter("nozzle_x").as_double();
+        double nozzle_y = this->get_parameter("nozzle_y").as_double();
+        double nozzle_z = this->get_parameter("nozzle_z").as_double();
+        
+        double nozzle_radius_m = this->get_parameter("nozzle_radius_m").as_double();
+        double seed_search_margin_m = this->get_parameter("seed_search_margin_m").as_double();
+        int search_half_y = this->get_parameter("search_half_y").as_int();
+        double fixed_seed_angle_deg = this->get_parameter("fixed_seed_angle_deg").as_double();
+        double seed_max_depth_offset_m = this->get_parameter("seed_max_depth_offset_m").as_double();
+
+        double slice_thickness_m = this->get_parameter("slice_thickness_m").as_double();
+        double slice_width_m = this->get_parameter("slice_width_m").as_double();
+        double slice_height_m = this->get_parameter("slice_height_m").as_double();
+
+        cv_bridge::CvImageConstPtr cv_ptr;
+        try {
+            cv_ptr = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::TYPE_32FC1);
+        } catch (cv_bridge::Exception& e) {
+            RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
+            return;
+        }
+
+        // Zero-copy reference to the image data
+        cv::Mat depth_img = cv_ptr->image;
+
+        auto t_bridge = std::chrono::high_resolution_clock::now();
+
+        // ==============================================================================
+        // Step 1: Seed Point Projection & Refinement (3D to 2D)
+        // ==============================================================================
+        if (nozzle_z <= 0) {
+            early_return_step1_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Invalid nozzle_z depth.");
+            check_print_diagnostics();
+            return;
+        }
+
+        int u_n = std::round((nozzle_x * fx / nozzle_z) + cx);
+        int v_n = std::round((nozzle_y * fy / nozzle_z) + cy);
+
+        if (u_n < 0 || u_n >= depth_img.cols || v_n < 0 || v_n >= depth_img.rows) {
+            early_return_step1_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Projected nozzle is out of image bounds.");
+            check_print_diagnostics();
+            return;
+        }
+
+        cv::Point seed_point(u_n, v_n);
+        
+        int r_inner_px = std::round((nozzle_radius_m * fx) / nozzle_z);
+        int r_outer_px = std::round(((nozzle_radius_m + seed_search_margin_m) * fx) / nozzle_z);
+        
+        if (fixed_seed_angle_deg >= 0.0) {
+            double theta = fixed_seed_angle_deg * M_PI / 180.0;
+            double r_mid_px = (r_inner_px + r_outer_px) / 2.0;
+            int u = std::round(u_n + r_mid_px * std::cos(theta));
+            int v = std::round(v_n + r_mid_px * std::sin(theta));
+            
+            if (u >= 0 && u < depth_img.cols && v >= 0 && v < depth_img.rows) {
+                seed_point = cv::Point(u, v);
+            } else {
+                early_return_step2_++;
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Fixed seed angle falls outside image bounds.");
+                check_print_diagnostics();
+                return;
+            }
+        } else {
+            float min_depth = std::numeric_limits<float>::max();
+            float max_valid_depth = nozzle_z + seed_max_depth_offset_m;
+
+            // Check if we have a previous path to guide the seed search direction (must be recent, < 0.5s)
+            bool use_guided_seed = false;
+            double guided_theta = 0.0;
+            if (has_last_seed_angle_ && !last_centerline_pts_.empty() && 
+                (this->now() - last_tangent_time_).seconds() < 0.5) {
+                double best_theta = -1e9;
+                double best_dist_diff = 1e9;
+                double target_r = (r_inner_px + r_outer_px) / 2.0;
+
+                // Estimate camera displacement: 300 mm/s speed * time delta
+                double dt = (this->now() - last_tangent_time_).seconds();
+                double speed = 0.3; // 300 mm/s
+                double shift_dist = speed * dt;
+                shift_dist = std::max(0.0, std::min(0.05, shift_dist)); // clamp to 5 cm max
+
+                for (const auto& p : last_centerline_pts_) {
+                    if (p.z <= 0.0) continue;
+                    
+                    // Shift the point backwards along the tangent (nozzle moved forward)
+                    cv::Point3f p_shifted = p + last_tangent_ * shift_dist;
+
+                    double u = (p_shifted.x * fx / p_shifted.z) + cx;
+                    double v = (p_shifted.y * fy / p_shifted.z) + cy;
+                    double dx = u - u_n;
+                    double dy = v - v_n;
+                    double dist = std::sqrt(dx * dx + dy * dy);
+
+                    if (dist >= r_inner_px && dist <= r_outer_px) {
+                        double diff = std::abs(dist - target_r);
+                        if (diff < best_dist_diff) {
+                            best_dist_diff = diff;
+                            best_theta = std::atan2(dy, dx);
+                        }
+                    }
+                }
+
+                if (best_theta < -1e8) {
+                    // Fallback: use the first point (old seed point) shifted
+                    const auto& p = last_centerline_pts_.front();
+                    if (p.z > 0.0) {
+                        cv::Point3f p_shifted = p + last_tangent_ * shift_dist;
+                        double u = (p_shifted.x * fx / p_shifted.z) + cx;
+                        double v = (p_shifted.y * fy / p_shifted.z) + cy;
+                        best_theta = std::atan2(v - v_n, u - u_n);
+                    }
+                }
+
+                if (best_theta > -1e8) {
+                    use_guided_seed = true;
+                    guided_theta = best_theta;
+                }
+            }
+
+            for (int v = v_n - r_outer_px; v <= v_n + r_outer_px; ++v) {
+                // Apply 180-degree arc constraint
+                if (search_half_y == 1 && v > v_n) continue; // Only top half (negative y)
+                if (search_half_y == -1 && v < v_n) continue; // Only bottom half (positive y)
+                
+                for (int u = u_n - r_outer_px; u <= u_n + r_outer_px; ++u) {
+                    if (u >= 0 && u < depth_img.cols && v >= 0 && v < depth_img.rows) {
+                        float dist_px = std::sqrt((u - u_n)*(u - u_n) + (v - v_n)*(v - v_n));
+                        if (dist_px >= r_inner_px && dist_px <= r_outer_px) {
+                            // Apply angular guidance constraint if available
+                            if (use_guided_seed) {
+                                double angle = std::atan2(v - v_n, u - u_n);
+                                double angle_diff = std::abs(angle - guided_theta);
+                                while (angle_diff > M_PI) angle_diff -= 2.0 * M_PI;
+                                angle_diff = std::abs(angle_diff);
+                                if (angle_diff > (30.0 * M_PI / 180.0)) {
+                                    continue; // Skip pixels outside the 30-degree sector
+                                }
+                            }
+
+                            float d = depth_img.at<float>(v, u);
+                            // Valid concrete is above or exactly at nozzle base
+                            if (d > 0.0f && d <= max_valid_depth && d < min_depth) {
+                                min_depth = d;
+                                seed_point = cv::Point(u, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (fixed_seed_angle_deg < 0.0 && seed_point.x == u_n && seed_point.y == v_n) {
+            early_return_step2_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "No attached layer found in the specified 180-degree arc around nozzle.");
+            check_print_diagnostics();
+            return;
+        }
+
+        // Publish real center for debugging
+        geometry_msgs::msg::PointStamped real_center_msg;
+        real_center_msg.header = msg->header;
+        real_center_msg.point.x = nozzle_x;
+        real_center_msg.point.y = nozzle_y;
+        real_center_msg.point.z = nozzle_z;
+        real_nozzle_pub_->publish(real_center_msg);
+
+        // Publish search area for debugging
+        nav_msgs::msg::Path search_area_msg;
+        search_area_msg.header = msg->header;
+
+        double r_in = nozzle_radius_m;
+        double r_out = nozzle_radius_m + seed_search_margin_m;
+        double start_angle = 0.0;
+        double end_angle = 2.0 * M_PI;
+
+        if (search_half_y == 1) { // top half (negative y)
+            start_angle = M_PI;
+            end_angle = 2.0 * M_PI;
+        } else if (search_half_y == -1) { // bottom half (positive y)
+            start_angle = 0.0;
+            end_angle = M_PI;
+        }
+
+        int num_pts = 30;
+        for (int i = 0; i <= num_pts; ++i) {
+            double theta = start_angle + (end_angle - start_angle) * (double)i / num_pts;
+            geometry_msgs::msg::PoseStamped p;
+            p.header = msg->header;
+            p.pose.position.x = nozzle_x + r_in * std::cos(theta);
+            p.pose.position.y = nozzle_y + r_in * std::sin(theta);
+            p.pose.position.z = nozzle_z;
+            p.pose.orientation.w = 1.0;
+            search_area_msg.poses.push_back(p);
+        }
+        for (int i = num_pts; i >= 0; --i) {
+            double theta = start_angle + (end_angle - start_angle) * (double)i / num_pts;
+            geometry_msgs::msg::PoseStamped p;
+            p.header = msg->header;
+            p.pose.position.x = nozzle_x + r_out * std::cos(theta);
+            p.pose.position.y = nozzle_y + r_out * std::sin(theta);
+            p.pose.position.z = nozzle_z;
+            p.pose.orientation.w = 1.0;
+            search_area_msg.poses.push_back(p);
+        }
+        if (!search_area_msg.poses.empty()) {
+            search_area_msg.poses.push_back(search_area_msg.poses.front());
+        }
+        search_area_pub_->publish(search_area_msg);
+
+        auto t_step1 = std::chrono::high_resolution_clock::now();
+
+        // ==============================================================================
+        // Step 2: ROI Cropping & Layer Segmentation (Flood Fill)
+        // ==============================================================================
+        int roi_radius = 40; // ~80x80 box, reduced for extra speed
+        int roi_x = std::max(0, seed_point.x - roi_radius);
+        int roi_y = std::max(0, seed_point.y - roi_radius);
+        int roi_w = std::min(depth_img.cols - roi_x, 2 * roi_radius + 1);
+        int roi_h = std::min(depth_img.rows - roi_y, 2 * roi_radius + 1);
+        
+        cv::Rect roi(roi_x, roi_y, roi_w, roi_h);
+        cv::Mat depth_roi = depth_img(roi);
+        cv::Point seed_roi(seed_point.x - roi_x, seed_point.y - roi_y);
+
+        // mask size needs to be +2 for floodfill
+        cv::Mat mask = cv::Mat::zeros(roi_h + 2, roi_w + 2, CV_8UC1);
+        int flags = 4 | (255 << 8) | cv::FLOODFILL_MASK_ONLY | cv::FLOODFILL_FIXED_RANGE;
+        cv::floodFill(depth_roi, mask, seed_roi, cv::Scalar(255), 0, 
+                      cv::Scalar(depth_tolerance_m), cv::Scalar(depth_tolerance_m), flags);
+
+        // Crop mask to actual ROI size
+        cv::Mat mask_roi = mask(cv::Rect(1, 1, roi_w, roi_h));
+
+        auto t_step2 = std::chrono::high_resolution_clock::now();
+
+        // ==============================================================================
+        // Step 3: Skeletonization & BFS Longest Path
+        // ==============================================================================
+        cv::Mat skeleton_img;
+        cv::ximgproc::thinning(mask_roi, skeleton_img, cv::ximgproc::THINNING_ZHANGSUEN);
+
+        // Find skeleton pixel closest to seed_roi
+        std::vector<cv::Point> skel_pts;
+        cv::findNonZero(skeleton_img, skel_pts);
+
+        if (skel_pts.empty()) {
+            early_return_step3_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Skeletonization yielded no points.");
+            check_print_diagnostics();
+            return;
+        }
+
+        cv::Point start_skel_pt = skel_pts[0];
+        float min_dist_sq = std::numeric_limits<float>::max();
+        for (const auto& pt : skel_pts) {
+            float dist_sq = (pt.x - seed_roi.x)*(pt.x - seed_roi.x) + (pt.y - seed_roi.y)*(pt.y - seed_roi.y);
+            if (dist_sq < min_dist_sq) {
+                min_dist_sq = dist_sq;
+                start_skel_pt = pt;
+            }
+        }
+
+        // BFS to find longest path and avoid spurs
+        int cols = skeleton_img.cols;
+        int total_pixels = skeleton_img.rows * cols;
+        std::vector<int> distance(total_pixels, -1);
+        std::vector<int> parent(total_pixels, -1);
+        std::queue<int> bfs_queue;
+        
+        int start_idx = start_skel_pt.y * cols + start_skel_pt.x;
+        
+        bfs_queue.push(start_idx);
+        distance[start_idx] = 0;
+        
+        int farthest_node = start_idx;
+        int max_dist = 0;
+        
+        while (!bfs_queue.empty()) {
+            int curr_idx = bfs_queue.front();
+            bfs_queue.pop();
+            
+            int cx_pt = curr_idx % cols;
+            int cy_pt = curr_idx / cols;
+            
+            // 8-connected neighbors
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = cx_pt + dx;
+                    int ny = cy_pt + dy;
+                    if (nx >= 0 && nx < skeleton_img.cols && ny >= 0 && ny < skeleton_img.rows) {
+                        if (skeleton_img.at<uchar>(ny, nx) > 0) {
+                            int n_idx = ny * cols + nx;
+                            if (distance[n_idx] == -1) { // not visited
+                                distance[n_idx] = distance[curr_idx] + 1;
+                                parent[n_idx] = curr_idx;
+                                bfs_queue.push(n_idx);
+                                
+                                if (distance[n_idx] > max_dist) {
+                                    max_dist = distance[n_idx];
+                                    farthest_node = n_idx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        // Backtrace from farthest_node to start_idx
+        std::vector<cv::Point> ordered_skel;
+        int curr = farthest_node;
+        while (curr != -1) {
+            ordered_skel.push_back(cv::Point(curr % cols, curr / cols));
+            curr = parent[curr];
+        }
+        std::reverse(ordered_skel.begin(), ordered_skel.end());
+
+        // Convert to 3D points
+        std::vector<cv::Point3f> centerline_pts;
+        for (const auto& pt : ordered_skel) {
+            cv::Point pt_global(pt.x + roi_x, pt.y + roi_y);
+            float z = depth_img.at<float>(pt_global.y, pt_global.x);
+            if (z > 0.0f && !std::isnan(z)) {
+                cv::Point3f p3d(
+                    (pt_global.x - cx) * z / fx,
+                    (pt_global.y - cy) * z / fy,
+                    z
+                );
+                centerline_pts.push_back(p3d);
+            }
+        }
+
+        auto t_step3 = std::chrono::high_resolution_clock::now();
+
+        if (centerline_pts.size() < 3) {
+            early_return_step4_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Skeleton extraction failed to produce enough 3D points.");
+            check_print_diagnostics();
+            return;
+        }
+
+        // Publish the actual 3D refined nozzle point for debugging
+        geometry_msgs::msg::PointStamped nozzle_msg;
+        nozzle_msg.header = msg->header;
+        nozzle_msg.point.x = centerline_pts.front().x;
+        nozzle_msg.point.y = centerline_pts.front().y;
+        nozzle_msg.point.z = centerline_pts.front().z;
+        nozzle_pub_->publish(nozzle_msg);
+
+        // ==============================================================================
+        // Step 4: True Arc Length & Target Point Evaluation
+        // ==============================================================================
+        std::vector<float> path_lengths(centerline_pts.size(), 0.0f);
+        for (size_t i = 1; i < centerline_pts.size(); ++i) {
+            path_lengths[i] = path_lengths[i-1] + cv::norm(centerline_pts[i] - centerline_pts[i-1]);
+        }
+
+        if (path_lengths.back() < target_distance_m) {
+            early_return_step5_++;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+                "Centerline ended before reaching %.3f meters (reached %.3f).", target_distance_m, path_lengths.back());
+            check_print_diagnostics();
+            return;
+        }
+
+        cv::Point3f target_pt;
+        int target_idx = -1;
+        for (size_t i = 0; i < centerline_pts.size() - 1; ++i) {
+            if (path_lengths[i] <= target_distance_m && path_lengths[i+1] >= target_distance_m) {
+                target_idx = i;
+                break;
+            }
+        }
+
+        if (target_idx != -1) {
+            float segment_len = path_lengths[target_idx+1] - path_lengths[target_idx];
+            float ratio = (segment_len > 0) ? (target_distance_m - path_lengths[target_idx]) / segment_len : 0.0f;
+            target_pt = centerline_pts[target_idx] + (centerline_pts[target_idx+1] - centerline_pts[target_idx]) * ratio;
+        } else {
+            target_pt = centerline_pts.back();
+            target_idx = centerline_pts.size() - 2;
+        }
+
+        // ==============================================================================
+        // Step 5: Advanced Model-Based Tangent Fitting (Segmented Line/Arc approximation)
+        // ==============================================================================
+        int window_pts_half = 15; // Larger window (~31 points, i.e., 3cm total path) to resist local roughness
+        std::vector<cv::Point3f> win_pts;
+        int start_w = std::max(0, target_idx - window_pts_half);
+        int end_w = std::min((int)centerline_pts.size() - 1, target_idx + window_pts_half);
+        int target_local_idx = target_idx - start_w;
+
+        for (int i = start_w; i <= end_w; ++i) {
+            win_pts.push_back(centerline_pts[i]);
+        }
+
+        cv::Point3f target_tangent;
+        std::vector<cv::Point3f> approx_centerline_pts = centerline_pts;
+
+        if (win_pts.size() >= 5) {
+            // 1. Fit Plane to the 3D window points using SVD
+            cv::Point3d centroid3d(0.0, 0.0, 0.0);
+            for (const auto& p : win_pts) {
+                centroid3d.x += p.x;
+                centroid3d.y += p.y;
+                centroid3d.z += p.z;
+            }
+            centroid3d.x /= win_pts.size();
+            centroid3d.y /= win_pts.size();
+            centroid3d.z /= win_pts.size();
+
+            cv::Mat cov = cv::Mat::zeros(3, 3, CV_64FC1);
+            for (const auto& p : win_pts) {
+                double dx = p.x - centroid3d.x;
+                double dy = p.y - centroid3d.y;
+                double dz = p.z - centroid3d.z;
+                cov.at<double>(0, 0) += dx * dx;
+                cov.at<double>(0, 1) += dx * dy;
+                cov.at<double>(0, 2) += dx * dz;
+                cov.at<double>(1, 0) += dy * dx;
+                cov.at<double>(1, 1) += dy * dy;
+                cov.at<double>(1, 2) += dy * dz;
+                cov.at<double>(2, 0) += dz * dx;
+                cov.at<double>(2, 1) += dz * dy;
+                cov.at<double>(2, 2) += dz * dz;
+            }
+            cov /= win_pts.size();
+
+            cv::Mat W, U, Vt;
+            cv::SVD::compute(cov, W, U, Vt);
+            cv::Point3d normal(Vt.at<double>(2, 0), Vt.at<double>(2, 1), Vt.at<double>(2, 2));
+            double n_len = cv::norm(normal);
+            if (n_len > 1e-9) {
+                normal.x /= n_len;
+                normal.y /= n_len;
+                normal.z /= n_len;
+            } else {
+                normal = cv::Point3d(0.0, 0.0, 1.0);
+            }
+
+            // 2. Project 3D points onto a 2D plane coordinate system
+            cv::Point3d u_axis;
+            if (std::abs(normal.z) < 0.9) {
+                u_axis = cv::Point3d(normal.y, -normal.x, 0.0);
+            } else {
+                u_axis = cv::Point3d(0.0, normal.z, -normal.y);
+            }
+            double u_len = cv::norm(u_axis);
+            u_axis.x /= u_len;
+            u_axis.y /= u_len;
+            u_axis.z /= u_len;
+
+            cv::Point3d v_axis(
+                normal.y * u_axis.z - normal.z * u_axis.y,
+                normal.z * u_axis.x - normal.x * u_axis.z,
+                normal.x * u_axis.y - normal.y * u_axis.x
+            );
+
+            std::vector<Point2D> pts_2d(win_pts.size());
+            for (size_t i = 0; i < win_pts.size(); ++i) {
+                double dx = win_pts[i].x - centroid3d.x;
+                double dy = win_pts[i].y - centroid3d.y;
+                double dz = win_pts[i].z - centroid3d.z;
+                pts_2d[i].u = dx * u_axis.x + dy * u_axis.y + dz * u_axis.z;
+                pts_2d[i].v = dx * v_axis.x + dy * v_axis.y + dz * v_axis.z;
+            }
+
+            // 3. Segment the window into Lines and Arcs and find the best fit configuration
+            int M = pts_2d.size();
+            const double SPLIT_PENALTY = 1.0e-5;  // Penalty in m^2 to prefer single models unless split is clearly better
+            const double CIRCLE_PENALTY = 5.0e-7; // Penalty in m^2 for using circle (higher complexity) over line
+
+            // Fit single models
+            Point2D single_line_dir, single_line_centroid;
+            double err_single_line = fit_line_2d(pts_2d, 0, M - 1, single_line_dir, single_line_centroid);
+
+            Point2D single_circle_center;
+            double single_circle_radius = 0.0;
+            double err_single_circle = fit_circle_2d(pts_2d, 0, M - 1, single_circle_center, single_circle_radius) + CIRCLE_PENALTY;
+
+            double min_total_err = std::min(err_single_line, err_single_circle);
+            std::string best_config = (err_single_line <= err_single_circle) ? "L" : "A";
+            int best_split = -1;
+
+            // Search over all split indices S
+            for (int S = 4; S <= M - 5; ++S) {
+                Point2D l1_dir, l1_centroid, l2_dir, l2_centroid;
+                Point2D c1_center, c2_center;
+                double r1 = 0.0, r2 = 0.0;
+
+                double e_L1 = fit_line_2d(pts_2d, 0, S, l1_dir, l1_centroid);
+                double e_A1 = fit_circle_2d(pts_2d, 0, S, c1_center, r1) + CIRCLE_PENALTY;
+
+                double e_L2 = fit_line_2d(pts_2d, S, M - 1, l2_dir, l2_centroid);
+                double e_A2 = fit_circle_2d(pts_2d, S, M - 1, c2_center, r2) + CIRCLE_PENALTY;
+
+                // LL (Line-Line)
+                double err_LL = e_L1 + e_L2 + SPLIT_PENALTY;
+                if (err_LL < min_total_err) {
+                    min_total_err = err_LL;
+                    best_config = "LL";
+                    best_split = S;
+                }
+
+                // LA (Line-Arc)
+                double err_LA = e_L1 + e_A2 + SPLIT_PENALTY;
+                if (err_LA < min_total_err) {
+                    min_total_err = err_LA;
+                    best_config = "LA";
+                    best_split = S;
+                }
+
+                // AL (Arc-Line)
+                double err_AL = e_A1 + e_L2 + SPLIT_PENALTY;
+                if (err_AL < min_total_err) {
+                    min_total_err = err_AL;
+                    best_config = "AL";
+                    best_split = S;
+                }
+
+                // AA (Arc-Arc)
+                double err_AA = e_A1 + e_A2 + SPLIT_PENALTY;
+                if (err_AA < min_total_err) {
+                    min_total_err = err_AA;
+                    best_config = "AA";
+                    best_split = S;
+                }
+            }
+
+            // 4. Calculate the 2D tangent direction based on the best fitting model at target_local_idx
+            Point2D tangent_2d = {0.0, 0.0};
+
+            if (best_config == "L") {
+                tangent_2d = single_line_dir;
+            } else if (best_config == "A") {
+                double u_t = pts_2d[target_local_idx].u;
+                double v_t = pts_2d[target_local_idx].v;
+                double du = u_t - single_circle_center.u;
+                double dv = v_t - single_circle_center.v;
+                tangent_2d = {-dv, du};
+                double len = std::sqrt(tangent_2d.u * tangent_2d.u + tangent_2d.v * tangent_2d.v);
+                if (len > 1e-9) {
+                    tangent_2d.u /= len;
+                    tangent_2d.v /= len;
+                } else {
+                    tangent_2d = {1.0, 0.0};
+                }
+            } else {
+                bool is_part1 = (target_local_idx <= best_split);
+                char model_char = is_part1 ? best_config[0] : best_config[1];
+                int start_idx = is_part1 ? 0 : best_split;
+                int end_idx = is_part1 ? best_split : M - 1;
+
+                if (model_char == 'L') {
+                    Point2D l_dir, l_centroid;
+                    fit_line_2d(pts_2d, start_idx, end_idx, l_dir, l_centroid);
+                    tangent_2d = l_dir;
+                } else {
+                    Point2D c_center;
+                    double r = 0.0;
+                    fit_circle_2d(pts_2d, start_idx, end_idx, c_center, r);
+                    double u_t = pts_2d[target_local_idx].u;
+                    double v_t = pts_2d[target_local_idx].v;
+                    double du = u_t - c_center.u;
+                    double dv = v_t - c_center.v;
+                    tangent_2d = {-dv, du};
+                    double len = std::sqrt(tangent_2d.u * tangent_2d.u + tangent_2d.v * tangent_2d.v);
+                    if (len > 1e-9) {
+                        tangent_2d.u /= len;
+                        tangent_2d.v /= len;
+                    } else {
+                        tangent_2d = {1.0, 0.0};
+                    }
+                }
+            }
+
+            // 5. Ensure the tangent points forward along the path direction
+            double path_du = pts_2d.back().u - pts_2d.front().u;
+            double path_dv = pts_2d.back().v - pts_2d.front().v;
+            if (tangent_2d.u * path_du + tangent_2d.v * path_dv < 0) {
+                tangent_2d.u = -tangent_2d.u;
+                tangent_2d.v = -tangent_2d.v;
+            }
+
+            // 6. Transform the 2D tangent direction back to 3D camera frame
+            target_tangent = cv::Point3f(
+                tangent_2d.u * u_axis.x + tangent_2d.v * v_axis.x,
+                tangent_2d.u * u_axis.y + tangent_2d.v * v_axis.y,
+                tangent_2d.u * u_axis.z + tangent_2d.v * v_axis.z
+            );
+
+            // 7. Generate approximated path points for the window
+            for (int i = 0; i < M; ++i) {
+                char m_char;
+                Point2D m_line_dir, m_line_centroid, m_circle_center;
+                double m_circle_radius = 0.0;
+
+                if (best_config == "L") {
+                    m_char = 'L';
+                    m_line_dir = single_line_dir;
+                    m_line_centroid = single_line_centroid;
+                } else if (best_config == "A") {
+                    m_char = 'A';
+                    m_circle_center = single_circle_center;
+                    m_circle_radius = single_circle_radius;
+                } else {
+                    bool is_p1 = (i <= best_split);
+                    m_char = is_p1 ? best_config[0] : best_config[1];
+                    int s_idx = is_p1 ? 0 : best_split;
+                    int e_idx = is_p1 ? best_split : M - 1;
+
+                    if (m_char == 'L') {
+                        fit_line_2d(pts_2d, s_idx, e_idx, m_line_dir, m_line_centroid);
+                    } else {
+                        fit_circle_2d(pts_2d, s_idx, e_idx, m_circle_center, m_circle_radius);
+                    }
+                }
+
+                Point2D Q;
+                if (m_char == 'L') {
+                    double du = pts_2d[i].u - m_line_centroid.u;
+                    double dv = pts_2d[i].v - m_line_centroid.v;
+                    double proj = du * m_line_dir.u + dv * m_line_dir.v;
+                    Q.u = m_line_centroid.u + proj * m_line_dir.u;
+                    Q.v = m_line_centroid.v + proj * m_line_dir.v;
+                } else {
+                    double du = pts_2d[i].u - m_circle_center.u;
+                    double dv = pts_2d[i].v - m_circle_center.v;
+                    double dist = std::sqrt(du * du + dv * dv);
+                    if (dist > 1e-9) {
+                        Q.u = m_circle_center.u + m_circle_radius * (du / dist);
+                        Q.v = m_circle_center.v + m_circle_radius * (dv / dist);
+                    } else {
+                        Q = pts_2d[i];
+                    }
+                }
+
+                approx_centerline_pts[start_w + i] = cv::Point3f(
+                    centroid3d.x + Q.u * u_axis.x + Q.v * v_axis.x,
+                    centroid3d.y + Q.u * u_axis.y + Q.v * v_axis.y,
+                    centroid3d.z + Q.u * u_axis.z + Q.v * v_axis.z
+                );
+            }
+        } else {
+            // Fallback for very short segment
+            target_tangent = centerline_pts[target_idx+1] - centerline_pts[target_idx];
+        }
+
+        float t_norm = cv::norm(target_tangent);
+        if (t_norm > 0) target_tangent /= t_norm;
+
+        // Temporal filtering (memory) of the tangent vector
+        if (has_last_tangent_ && (this->now() - last_tangent_time_).seconds() < 0.5) {
+            // Check orientation alignment to avoid 180-degree flips
+            if (target_tangent.dot(last_tangent_) < 0.0f) {
+                target_tangent = -target_tangent;
+            }
+            double alpha = 0.3; // EMA factor (30% current frame, 70% memory)
+            target_tangent = target_tangent * alpha + last_tangent_ * (1.0f - alpha);
+            float norm_val = cv::norm(target_tangent);
+            if (norm_val > 1e-6) {
+                target_tangent /= norm_val;
+            }
+        }
+        
+        // Update memory
+        last_tangent_ = target_tangent;
+        has_last_tangent_ = true;
+        last_tangent_time_ = this->now();
+        
+        last_centerline_pts_ = centerline_pts;
+        has_last_seed_angle_ = true;
+        
+        tracking_success = true;
+
+        // Visualizing the path
+        nav_msgs::msg::Path path_msg;
+        path_msg.header = msg->header;
+        for (const auto& p : centerline_pts) {
+            geometry_msgs::msg::PoseStamped pose;
+            pose.header = msg->header;
+            pose.pose.position.x = p.x; pose.pose.position.y = p.y; pose.pose.position.z = p.z;
+            pose.pose.orientation.w = 1.0;
+            path_msg.poses.push_back(pose);
+        }
+        centerline_pub_->publish(path_msg);
+
+        // Visualizing the approximated path
+        nav_msgs::msg::Path approx_path_msg;
+        approx_path_msg.header = msg->header;
+        for (const auto& p : approx_centerline_pts) {
+            geometry_msgs::msg::PoseStamped pose;
+            pose.header = msg->header;
+            pose.pose.position.x = p.x; pose.pose.position.y = p.y; pose.pose.position.z = p.z;
+            pose.pose.orientation.w = 1.0;
+            approx_path_msg.poses.push_back(pose);
+        }
+        approx_path_pub_->publish(approx_path_msg);
+
+        auto t_step4 = std::chrono::high_resolution_clock::now();
+
+        // ==============================================================================
+        // Step 6: Construct and Publish Pose
+        // ==============================================================================
+        geometry_msgs::msg::PoseStamped pose_msg;
+        pose_msg.header = msg->header;
+        pose_msg.pose.position.x = target_pt.x;
+        pose_msg.pose.position.y = target_pt.y;
+        pose_msg.pose.position.z = target_pt.z;
+
+        tf2::Vector3 tangent(target_tangent.x, target_tangent.y, target_tangent.z);
+        tangent.normalize();
+        tf2::Vector3 x_axis(1, 0, 0); 
+        tf2::Vector3 axis = x_axis.cross(tangent);
+        tf2::Quaternion q;
+        
+        if (axis.length() < 1e-6) { 
+            if (x_axis.dot(tangent) > 0) q.setRPY(0, 0, 0);
+            else q.setRPY(0, M_PI, 0);
+        } else {
+            axis.normalize();
+            double angle = std::acos(x_axis.dot(tangent));
+            q.setRotation(axis, angle);
+        }
+
+        pose_msg.pose.orientation.x = q.x();
+        pose_msg.pose.orientation.y = q.y();
+        pose_msg.pose.orientation.z = q.z();
+        pose_msg.pose.orientation.w = q.w();
+
+        pose_pub_->publish(pose_msg);
+
+        // --- Broadcast TF ---
+        geometry_msgs::msg::TransformStamped t_camera_to_ugello;
+        try {
+            t_camera_to_ugello = tf_buffer_->lookupTransform(
+                "ugello_link", msg->header.frame_id, 
+                msg->header.stamp, rclcpp::Duration::from_seconds(0.1));
+                
+            geometry_msgs::msg::PoseStamped pose_in_ugello;
+            tf2::doTransform(pose_msg, pose_in_ugello, t_camera_to_ugello);
+
+            geometry_msgs::msg::TransformStamped t_layer;
+            t_layer.header.stamp = msg->header.stamp;
+            t_layer.header.frame_id = "ugello_link";
+            t_layer.child_frame_id = "layer_target_frame";
+            t_layer.transform.translation.x = pose_in_ugello.pose.position.x;
+            t_layer.transform.translation.y = pose_in_ugello.pose.position.y;
+            t_layer.transform.translation.z = pose_in_ugello.pose.position.z;
+            t_layer.transform.rotation = pose_in_ugello.pose.orientation;
+
+            tf_broadcaster_->sendTransform(t_layer);
+        } catch (const tf2::TransformException & ex) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Could not transform target pose to ugello_link: %s", ex.what());
+        }
+
+        auto t_step56 = std::chrono::high_resolution_clock::now();
+
+        // ==============================================================================
+        // Step 7: Slice Extraction from Depth Image
+        // ==============================================================================
+        tf2::Matrix3x3 R_tf(q);
+        tf2::Vector3 x_loc = R_tf.getColumn(0); // local x (tangent vector)
+        tf2::Vector3 y_loc = R_tf.getColumn(1); // local y
+        tf2::Vector3 z_loc = R_tf.getColumn(2); // local z
+
+        double x_half = slice_thickness_m / 2.0;
+        double y_half = slice_width_m;
+        double z_half = slice_height_m;
+
+        // Compute 2D bounding box of the 3D crop box projected onto the image plane
+        double x_vals[2] = {-x_half, x_half};
+        double y_vals[2] = {-y_half, y_half};
+        double z_vals[2] = {-z_half, z_half};
+
+        double u_min = std::numeric_limits<double>::max();
+        double u_max = -std::numeric_limits<double>::max();
+        double v_min = std::numeric_limits<double>::max();
+        double v_max = -std::numeric_limits<double>::max();
+
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                for (int k = 0; k < 2; ++k) {
+                    double X_c = target_pt.x + x_vals[i] * x_loc.x() + y_vals[j] * y_loc.x() + z_vals[k] * z_loc.x();
+                    double Y_c = target_pt.y + x_vals[i] * x_loc.y() + y_vals[j] * y_loc.y() + z_vals[k] * z_loc.y();
+                    double Z_c = target_pt.z + x_vals[i] * x_loc.z() + y_vals[j] * y_loc.z() + z_vals[k] * z_loc.z();
+
+                    if (Z_c <= 0.0) continue;
+
+                    double u = (X_c * fx / Z_c) + cx;
+                    double v = (Y_c * fy / Z_c) + cy;
+
+                    if (u < u_min) u_min = u;
+                    if (u > u_max) u_max = u;
+                    if (v < v_min) v_min = v;
+                    if (v > v_max) v_max = v;
+                }
+            }
+        }
+
+        std::vector<cv::Point3f> slice_points;
+
+        if (u_min < u_max && v_min < v_max) {
+            int u_start = std::max(0, (int)std::floor(u_min));
+            int u_end = std::min(depth_img.cols - 1, (int)std::ceil(u_max));
+            int v_start = std::max(0, (int)std::floor(v_min));
+            int v_end = std::min(depth_img.rows - 1, (int)std::ceil(v_max));
+
+            for (int v = v_start; v <= v_end; ++v) {
+                for (int u = u_start; u <= u_end; ++u) {
+                    float z_val = depth_img.at<float>(v, u);
+                    if (z_val <= 0.0f || std::isnan(z_val)) continue;
+
+                    // Reconstruct 3D point in camera frame
+                    double X_p = (u - cx) * z_val / fx;
+                    double Y_p = (v - cy) * z_val / fy;
+                    double Z_p = z_val;
+
+                    // Transform to local frame
+                    tf2::Vector3 diff(X_p - target_pt.x, Y_p - target_pt.y, Z_p - target_pt.z);
+                    double x_l = diff.dot(x_loc);
+                    double y_l = diff.dot(y_loc);
+                    double z_l = diff.dot(z_loc);
+
+                    // Check crop box limits
+                    if (x_l >= -x_half && x_l <= x_half &&
+                        y_l >= -y_half && y_l <= y_half &&
+                        z_l >= -z_half && z_l <= z_half) {
+                        
+                        // Flatten point (x = 0) and store in local frame coordinates
+                        slice_points.push_back(cv::Point3f(0.0f, y_l, z_l));
+                    }
+                }
+            }
+        }
+
+        // Publish PointCloud2
+        if (!slice_points.empty()) {
+            sensor_msgs::msg::PointCloud2 roi_msg;
+            roi_msg.header.frame_id = "layer_target_frame";
+            roi_msg.header.stamp = t_start_ros;
+
+            sensor_msgs::PointCloud2Modifier modifier(roi_msg);
+            modifier.setPointCloud2Fields(3,
+                "x", 1, sensor_msgs::msg::PointField::FLOAT32,
+                "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+                "z", 1, sensor_msgs::msg::PointField::FLOAT32);
+
+            modifier.resize(slice_points.size());
+
+            sensor_msgs::PointCloud2Iterator<float> iter_x(roi_msg, "x");
+            sensor_msgs::PointCloud2Iterator<float> iter_y(roi_msg, "y");
+            sensor_msgs::PointCloud2Iterator<float> iter_z(roi_msg, "z");
+
+            for (const auto& pt : slice_points) {
+                *iter_x = pt.x;
+                *iter_y = pt.y;
+                *iter_z = pt.z;
+                ++iter_x; ++iter_y; ++iter_z;
+            }
+            roi_pub_->publish(roi_msg);
+        }
+
+        auto t_end = std::chrono::high_resolution_clock::now();
+        double ms_bridge = std::chrono::duration<double, std::milli>(t_bridge - t_start).count();
+        double ms_step1  = std::chrono::duration<double, std::milli>(t_step1 - t_bridge).count();
+        double ms_step2  = std::chrono::duration<double, std::milli>(t_step2 - t_step1).count();
+        double ms_step3  = std::chrono::duration<double, std::milli>(t_step3 - t_step2).count();
+        double ms_step4  = std::chrono::duration<double, std::milli>(t_step4 - t_step3).count();
+        double ms_step56 = std::chrono::duration<double, std::milli>(t_step56 - t_step4).count();
+        double ms_step7  = std::chrono::duration<double, std::milli>(t_end - t_step56).count();
+        double ms_total  = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            "Profiling (ms) | Total: %.2f | Bridge: %.2f | S1 (Seed): %.2f | S2 (Flood): %.2f | S3 (Skel): %.2f | S4 (Tangent): %.2f | S5/6 (Pose/TF): %.2f | S7 (Slice): %.2f | Points: %zu",
+            ms_total, ms_bridge, ms_step1, ms_step2, ms_step3, ms_step4, ms_step56, ms_step7, slice_points.size());
+
+        publish_count_++;
+        check_print_diagnostics();
+    }
+
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr nozzle_pub_; // Detected seed point
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr centerline_pub_;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr approx_path_pub_;
+    
+    // Debug publishers
+    rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr real_nozzle_pub_;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr search_area_pub_;
+    
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr roi_pub_;
+
+    cv::Point3f last_tangent_;
+    bool has_last_tangent_ = false;
+    rclcpp::Time last_tangent_time_;
+
+    std::vector<cv::Point3f> last_centerline_pts_;
+    bool has_last_seed_angle_ = false;
+
+    std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+    std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+
+    int callback_count_ = 0;
+    int publish_count_ = 0;
+    int early_return_step1_ = 0;
+    int early_return_step2_ = 0;
+    int early_return_step3_ = 0;
+    int early_return_step4_ = 0;
+    int early_return_step5_ = 0;
+
+    void check_print_diagnostics() {
+        if (callback_count_ >= 15) {
+            RCLCPP_INFO(this->get_logger(),
+                "[FPS DIAGNOSTIC] Received: %d | Published: %d | Early Returns: Step1(Nozzle): %d, Step2(Seed): %d, Step3(SkelEmpty): %d, Step4(SkelShort): %d, Step5(Length): %d",
+                callback_count_, publish_count_, early_return_step1_, early_return_step2_, early_return_step3_, early_return_step4_, early_return_step5_);
+            callback_count_ = 0;
+            publish_count_ = 0;
+            early_return_step1_ = 0;
+            early_return_step2_ = 0;
+            early_return_step3_ = 0;
+            early_return_step4_ = 0;
+            early_return_step5_ = 0;
+        }
+    }
+};
+
+int main(int argc, char * argv[])
+{
+    rclcpp::init(argc, argv);
+    rclcpp::spin(std::make_shared<LayerTangentTrackerNode>());
+    rclcpp::shutdown();
+    return 0;
+}
