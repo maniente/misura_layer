@@ -54,8 +54,19 @@ To find the seed point, the node checks pixels in this ring:
 * **Unguided Search**: Falls back to an angular search within a $180^\circ$ semi-circular arc (defined by `search_half_y`) behind the printing direction.
 * **Selection**: The pixel within the search sector that has the **minimum depth** (highest point on the bead) and is within the depth range $Z_N + \delta_{\text{depth\_offset}}$ is selected.
 
-#### Step 3: Flood Fill Segmentation
-An $80 \times 80$ pixel Region of Interest (ROI) is cropped around the seed point. A fixed-range `cv::floodFill` is executed starting at the local seed coordinate. Pixels are added to the mask if their depth difference from the seed is within $\pm\text{depth\_tolerance\_m}$ (default: $3\text{ mm}$). This isolates the continuous, printed concrete bead from background clutter.
+#### Step 3: Flood Fill Segmentation & Bridge Severing
+An $80 \times 80$ pixel (or larger) Region of Interest (ROI) is cropped around the seed point. To isolate the continuous, printed concrete bead from background clutter and prevent segmentation leakage to adjacent beads, the node implements two configurable methods:
+
+1. **Symmetric or Asymmetric Flood Fill**:
+   * **Symmetric Mode** (`use_asymmetric_tolerance` = `false`): A fixed-range `cv::floodFill` is executed starting at the local seed coordinate. Pixels are added to the mask if their depth difference from the seed is within $\pm\text{depth\_tolerance\_m}$ (default: $3\text{ mm}$).
+   * **Asymmetric Mode** (`use_asymmetric_tolerance` = `true`): Allows different thresholds for shallower vs. deeper deviations:
+     * `depth_tolerance_low_m` defines the allowable deviation for pixels **shallower** (closer to the camera, corresponding to the concrete top profile).
+     * `depth_tolerance_up_m` defines the allowable deviation for pixels **deeper** (further from the camera, corresponding to the concrete base/print bed). Setting this smaller (e.g., $1.5$–$2\text{ mm}$) prevents leakage across deep gaps/bridges between adjacent beads.
+
+2. **Morphological Opening Filter** (`use_morphology` = `true`):
+   * Applies a morphological opening operation (`cv::morphologyEx` with `cv::MORPH_OPEN`) on the segmented ROI mask using a structuring element of size `morphology_kernel_size` (default: 3x3).
+   * Since the concrete bead is thick (15–20px wide in the image) and the leaking bridge connecting the two legs of a U-turn is very thin (1–3px wide), the erosion step completely erases the bridge while preserving the main beads. The subsequent dilation restores the beads to their original size, keeping them completely disconnected.
+   * This guarantees that the BFS centerline tracking remains locked onto the active leg.
 
 #### Step 4: Skeletonization & BFS Centerline Extraction
 1. **Thinning**: The Zhang-Suen skeletonization algorithm (`cv::ximgproc::thinning`) is applied to the flood-filled binary mask to reduce the bead shape to a 1-pixel-wide skeleton.
@@ -248,8 +259,14 @@ graph TD
 | **`search_half_y`** | `int` | `1` | Restricts the angular search sector for the seed: `1` for the upper half (image $v < v_N$), `-1` for the lower half ($v > v_N$), and `0` for a full $360^\circ$ search. |
 | **`fixed_seed_angle_deg`** | `double` | `-1.0` | If $\ge 0.0$, disables search and locks the seed direction to this angle (in degrees) relative to the nozzle. |
 | **`seed_max_depth_offset_m`**| `double` | `0.005` | Maximum distance ($5\text{ mm}$) below the nozzle height where concrete is expected. Filters out points that are too deep (like the print bed). |
-| **`depth_tolerance_m`** | `double` | `0.003` | Depth tolerance ($3\text{ mm}$) used by the `floodFill` segmentation. A value that is too small splits the bead mask; a value that is too large merges background pixels. |
+| **`depth_tolerance_m`** | `double` | `0.003` | Depth tolerance ($3\text{ mm}$) used by symmetric flood fill. |
+| **`use_asymmetric_tolerance`** | `bool` | `false` | Enable asymmetric flood fill depth tolerances. |
+| **`depth_tolerance_low_m`** | `double` | `0.003` | Lower depth tolerance (shallower points) when asymmetric mode is active. |
+| **`depth_tolerance_up_m`** | `double` | `0.003` | Upper depth tolerance (deeper points) when asymmetric mode is active. |
+| **`use_morphology`** | `bool` | `false` | Enable morphological opening to break narrow bridges between parallel beads. |
+| **`morphology_kernel_size`** | `int` | `3` | Kernel size (e.g. 3 for 3x3) for the morphological opening structuring element. |
 | **`target_distance_m`** | `double` | `0.03` | The distance ($3\text{ cm}$) behind the nozzle along the centerline where the cross-sectional slice is extracted. |
+| **`min_path_length_m`** | `double` | `0.08` | Minimum total path length ($8\text{ cm}$) required to output a target pose. Avoids tracking distortion from boundary artifacts on short segments. |
 | **`slice_thickness_m`** | `double` | `0.001` | Thickness ($1\text{ mm}$) of the extracted cross-sectional slice. |
 | **`slice_width_m`** | `double` | `0.035` | Half-width of the crop box ($3.5\text{ cm}$, for a $7\text{ cm}$ total width). |
 | **`slice_height_m`** | `double` | `0.05` | Half-height of the crop box ($5\text{ cm}$, for a $10\text{ cm}$ total height). |
@@ -290,3 +307,21 @@ To run with simulation time (e.g. when playing back data from a rosbag):
 ```bash
 ros2 launch misura_layer misura_launch.py use_sim_time:=true
 ```
+
+### 5.3 Customizing Flood Fill & Segmentation Settings
+You can select different segmentation techniques directly from the command line:
+
+* **To run with Asymmetric Flood Fill (No Morphology)**:
+  ```bash
+  ros2 run misura_layer layer_tangent_tracker_node --ros-args -p use_asymmetric_tolerance:=true -p depth_tolerance_low_m:=0.004 -p depth_tolerance_up_m:=0.002
+  ```
+
+* **To run with Morphological Opening (Symmetric Flood Fill)**:
+  ```bash
+  ros2 run misura_layer layer_tangent_tracker_node --ros-args -p use_morphology:=true -p morphology_kernel_size:=3
+  ```
+
+* **To run with BOTH Asymmetric Flood Fill and Morphological Opening**:
+  ```bash
+  ros2 run misura_layer layer_tangent_tracker_node --ros-args -p use_asymmetric_tolerance:=true -p depth_tolerance_low_m:=0.004 -p depth_tolerance_up_m:=0.002 -p use_morphology:=true -p morphology_kernel_size:=3
+  ```

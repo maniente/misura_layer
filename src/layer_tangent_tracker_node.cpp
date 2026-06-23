@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -143,39 +144,39 @@ public:
     LayerTangentTrackerNode() : Node("layer_tangent_tracker")
     {
         // 1. Declare Parameters
-        this->declare_parameter("fx", 253.0);
-        this->declare_parameter("fy", 253.0);
-        this->declare_parameter("cx", 240.0);
-        this->declare_parameter("cy", 135.0);
         
         this->declare_parameter("target_distance_m", 0.03);
+        this->declare_parameter("min_path_length_m", 0.08);
         this->declare_parameter("depth_tolerance_m", 0.003);
-        
-        this->declare_parameter("visualize_distance_m", 0.08);
-        this->declare_parameter("line_tolerance_m", 0.004);
-        this->declare_parameter("polyline_step_m", 0.005);
-        
-        // Placeholder per user request
-        this->declare_parameter("nozzle_x", 0.02);
-        this->declare_parameter("nozzle_y", 0.105);
-        this->declare_parameter("nozzle_z", 0.27);
+        this->declare_parameter("use_asymmetric_tolerance", false);
+        this->declare_parameter("depth_tolerance_low_m", 0.004);
+        this->declare_parameter("depth_tolerance_up_m", 0.003);
+        this->declare_parameter("use_morphology", false);
+        this->declare_parameter("morphology_kernel_size", 3);
         
         // Seed Point search parameters
-        this->declare_parameter("nozzle_radius_m", 0.02);
-        this->declare_parameter("seed_search_margin_m", 0.005);
+        this->declare_parameter("nozzle_radius_m", 0.012);
+        this->declare_parameter("seed_search_margin_m", 0.002);
         this->declare_parameter("search_half_y", 1); // 1 = top half (y<0), -1 = bottom half (y>0), 0 = full circle
         this->declare_parameter("fixed_seed_angle_deg",-1.0);
-        this->declare_parameter("seed_max_depth_offset_m", 0.005);
+        this->declare_parameter("seed_max_depth_offset_m", 0.01); // 2cm deeper than nozzle (under)
+        this->declare_parameter("seed_min_depth_offset_m", 0.02); // 2cm closer than nozzle (upper)
 
         // Slice extraction parameters
-        this->declare_parameter("slice_thickness_m", 0.001);
+        this->declare_parameter("slice_thickness_m", 0.005);
         this->declare_parameter("slice_width_m", 0.035);
-        this->declare_parameter("slice_height_m", 0.05);
+        this->declare_parameter("slice_height_m", 0.04);
 
         // 2. Setup Subscriptions & Publishers
         rclcpp::QoS qos = rclcpp::SensorDataQoS();
+        
+        camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+            "/camera/camera/depth/camera_info", qos,
+            std::bind(&LayerTangentTrackerNode::camera_info_callback, this, std::placeholders::_1)
+        );
+
         depth_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-            "/camera/reconstructed_depth/image_raw", qos,
+            "/camera/camera/depth/image_rect_raw", qos,
             std::bind(&LayerTangentTrackerNode::depth_callback, this, std::placeholders::_1)
         );
 
@@ -186,6 +187,8 @@ public:
         
         real_nozzle_pub_ = this->create_publisher<geometry_msgs::msg::PointStamped>("/debug/real_nozzle_center", 10);
         search_area_pub_ = this->create_publisher<nav_msgs::msg::Path>("/debug/search_area", 10);
+        
+        debug_image_pub_ = this->create_publisher<sensor_msgs::msg::Image>("/debug/tracking_image", 1);
         
         roi_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/misura/flattened_roi", 10);
 
@@ -199,6 +202,11 @@ public:
 private:
     void depth_callback(const sensor_msgs::msg::Image::SharedPtr msg)
     {
+        if (!has_camera_info_) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Waiting for CameraInfo...");
+            return;
+        }
+
         auto t_start = std::chrono::high_resolution_clock::now();
         rclcpp::Time t_start_ros = this->now();
 
@@ -221,36 +229,65 @@ private:
         RAII_Cleanup cleanup(tracking_success, has_last_tangent_, has_last_seed_angle_);
 
         // Retrieve dynamic parameters
-        double fx = this->get_parameter("fx").as_double();
-        double fy = this->get_parameter("fy").as_double();
-        double cx = this->get_parameter("cx").as_double();
-        double cy = this->get_parameter("cy").as_double();
+        double fx = fx_;
+        double fy = fy_;
+        double cx = cx_;
+        double cy = cy_;
         double target_distance_m = this->get_parameter("target_distance_m").as_double();
+        double min_path_length_m = this->get_parameter("min_path_length_m").as_double();
         double depth_tolerance_m = this->get_parameter("depth_tolerance_m").as_double();
-        double nozzle_x = this->get_parameter("nozzle_x").as_double();
-        double nozzle_y = this->get_parameter("nozzle_y").as_double();
-        double nozzle_z = this->get_parameter("nozzle_z").as_double();
+        bool use_asymmetric_tolerance = this->get_parameter("use_asymmetric_tolerance").as_bool();
+        double depth_tolerance_low_m = this->get_parameter("depth_tolerance_low_m").as_double();
+        double depth_tolerance_up_m = this->get_parameter("depth_tolerance_up_m").as_double();
+        bool use_morphology = this->get_parameter("use_morphology").as_bool();
+        int morphology_kernel_size = this->get_parameter("morphology_kernel_size").as_int();
+
+        if (!has_nozzle_tf_) {
+            try {
+                geometry_msgs::msg::TransformStamped transformStamped = tf_buffer_->lookupTransform(
+                    msg->header.frame_id, "ugello_link", tf2::TimePointZero);
+                nozzle_x_ = transformStamped.transform.translation.x;
+                nozzle_y_ = transformStamped.transform.translation.y;
+                nozzle_z_ = transformStamped.transform.translation.z;
+                has_nozzle_tf_ = true;
+            } catch (tf2::TransformException & ex) {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
+                    "Waiting for TF from %s to ugello_link...", msg->header.frame_id.c_str());
+                return;
+            }
+        }
+        
+        double nozzle_x = nozzle_x_;
+        double nozzle_y = nozzle_y_;
+        double nozzle_z = nozzle_z_;
         
         double nozzle_radius_m = this->get_parameter("nozzle_radius_m").as_double();
         double seed_search_margin_m = this->get_parameter("seed_search_margin_m").as_double();
         int search_half_y = this->get_parameter("search_half_y").as_int();
         double fixed_seed_angle_deg = this->get_parameter("fixed_seed_angle_deg").as_double();
         double seed_max_depth_offset_m = this->get_parameter("seed_max_depth_offset_m").as_double();
+        double seed_min_depth_offset_m = this->get_parameter("seed_min_depth_offset_m").as_double();
 
         double slice_thickness_m = this->get_parameter("slice_thickness_m").as_double();
         double slice_width_m = this->get_parameter("slice_width_m").as_double();
         double slice_height_m = this->get_parameter("slice_height_m").as_double();
 
-        cv_bridge::CvImageConstPtr cv_ptr;
+        cv_bridge::CvImagePtr cv_ptr;
         try {
-            cv_ptr = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::TYPE_32FC1);
+            // Use toCvCopy because we might modify the image in-place to scale units
+            cv_ptr = cv_bridge::toCvCopy(msg, sensor_msgs::image_encodings::TYPE_32FC1);
         } catch (cv_bridge::Exception& e) {
             RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
             return;
         }
 
-        // Zero-copy reference to the image data
         cv::Mat depth_img = cv_ptr->image;
+        
+        // REP-118 Standard: 16UC1 is in millimeters, 32FC1 is in meters.
+        // If the original image was 16UC1, convert the float values from mm to m.
+        if (msg->encoding == sensor_msgs::image_encodings::TYPE_16UC1) {
+            depth_img *= 0.001f;
+        }
 
         auto t_bridge = std::chrono::high_resolution_clock::now();
 
@@ -274,8 +311,53 @@ private:
             return;
         }
 
-        cv::Point seed_point(u_n, v_n);
         
+        // Publish search area for debugging
+        nav_msgs::msg::Path search_area_msg;
+        search_area_msg.header = msg->header;
+
+        double r_in = nozzle_radius_m;
+        double r_out = nozzle_radius_m + seed_search_margin_m;
+        double start_angle = 0.0;
+        double end_angle = 2.0 * M_PI;
+
+        if (search_half_y == 1) { // top half (negative y)
+            start_angle = M_PI;
+            end_angle = 2.0 * M_PI;
+        } else if (search_half_y == -1) { // bottom half (positive y)
+            start_angle = 0.0;
+            end_angle = M_PI;
+        }
+
+        int num_pts = 30;
+        for (int i = 0; i <= num_pts; ++i) {
+            double theta = start_angle + (end_angle - start_angle) * (double)i / num_pts;
+            geometry_msgs::msg::PoseStamped p;
+            p.header = msg->header;
+            p.pose.position.x = nozzle_x + r_in * std::cos(theta);
+            p.pose.position.y = nozzle_y + r_in * std::sin(theta);
+            p.pose.position.z = nozzle_z;
+            p.pose.orientation.w = 1.0;
+            search_area_msg.poses.push_back(p);
+        }
+        for (int i = num_pts; i >= 0; --i) {
+            double theta = start_angle + (end_angle - start_angle) * (double)i / num_pts;
+            geometry_msgs::msg::PoseStamped p;
+            p.header = msg->header;
+            p.pose.position.x = nozzle_x + r_out * std::cos(theta);
+            p.pose.position.y = nozzle_y + r_out * std::sin(theta);
+            p.pose.position.z = nozzle_z;
+            p.pose.orientation.w = 1.0;
+            search_area_msg.poses.push_back(p);
+        }
+        if (!search_area_msg.poses.empty()) {
+            search_area_msg.poses.push_back(search_area_msg.poses.front());
+        }
+        search_area_pub_->publish(search_area_msg);
+
+
+        cv::Point seed_point(u_n, v_n);
+         
         int r_inner_px = std::round((nozzle_radius_m * fx) / nozzle_z);
         int r_outer_px = std::round(((nozzle_radius_m + seed_search_margin_m) * fx) / nozzle_z);
         
@@ -296,6 +378,14 @@ private:
         } else {
             float min_depth = std::numeric_limits<float>::max();
             float max_valid_depth = nozzle_z + seed_max_depth_offset_m;
+            float min_valid_depth = nozzle_z - seed_min_depth_offset_m;
+            
+            int debug_pixels_in_ring = 0;
+            int debug_pixels_depth_zero = 0;
+            int debug_pixels_too_deep = 0;
+            int debug_pixels_too_shallow = 0;
+            int debug_pixels_guided_out = 0;
+            std::vector<float> all_depths;
 
             // Check if we have a previous path to guide the seed search direction (must be recent, < 0.5s)
             bool use_guided_seed = false;
@@ -359,6 +449,7 @@ private:
                     if (u >= 0 && u < depth_img.cols && v >= 0 && v < depth_img.rows) {
                         float dist_px = std::sqrt((u - u_n)*(u - u_n) + (v - v_n)*(v - v_n));
                         if (dist_px >= r_inner_px && dist_px <= r_outer_px) {
+                            debug_pixels_in_ring++;
                             // Apply angular guidance constraint if available
                             if (use_guided_seed) {
                                 double angle = std::atan2(v - v_n, u - u_n);
@@ -366,13 +457,21 @@ private:
                                 while (angle_diff > M_PI) angle_diff -= 2.0 * M_PI;
                                 angle_diff = std::abs(angle_diff);
                                 if (angle_diff > (30.0 * M_PI / 180.0)) {
+                                    debug_pixels_guided_out++;
                                     continue; // Skip pixels outside the 30-degree sector
                                 }
                             }
 
                             float d = depth_img.at<float>(v, u);
-                            // Valid concrete is above or exactly at nozzle base
-                            if (d > 0.0f && d <= max_valid_depth && d < min_depth) {
+                            all_depths.push_back(d);
+                            // Valid concrete is strictly around the nozzle depth
+                            if (d <= 0.0f) {
+                                debug_pixels_depth_zero++;
+                            } else if (d > max_valid_depth) {
+                                debug_pixels_too_deep++;
+                            } else if (d < min_valid_depth) {
+                                debug_pixels_too_shallow++;
+                            } else if (d < min_depth) {
                                 min_depth = d;
                                 seed_point = cv::Point(u, v);
                             }
@@ -380,72 +479,34 @@ private:
                     }
                 }
             }
+            if (seed_point.x == u_n && seed_point.y == v_n) {
+                early_return_step2_++;
+                
+                static int seed_fail_count = 0;
+                seed_fail_count++;
+                if (seed_fail_count % 15 == 0) {
+                    std::stringstream ss;
+                    int step = std::max(1, (int)all_depths.size() / 10);
+                    for (size_t i = 0; i < all_depths.size() && i < 10 * step; i += step) {
+                        ss << std::fixed << std::setprecision(3) << all_depths[i] << " ";
+                    }
+                    RCLCPP_WARN(this->get_logger(), 
+                        "[SEED DEBUG] Failed. Checked Ring Px: %d | Depth 0.0: %d | Too deep (>%.3fm): %d | Too shallow (<%.3fm): %d | Guided Out: %d\nSample Depths: %s", 
+                        debug_pixels_in_ring, debug_pixels_depth_zero, max_valid_depth, debug_pixels_too_deep, min_valid_depth, debug_pixels_too_shallow, debug_pixels_guided_out, ss.str().c_str());
+                }
+                
+                check_print_diagnostics();
+                return;
+            }
         }
 
-        if (fixed_seed_angle_deg < 0.0 && seed_point.x == u_n && seed_point.y == v_n) {
-            early_return_step2_++;
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "No attached layer found in the specified 180-degree arc around nozzle.");
-            check_print_diagnostics();
-            return;
-        }
-
-        // Publish real center for debugging
-        geometry_msgs::msg::PointStamped real_center_msg;
-        real_center_msg.header = msg->header;
-        real_center_msg.point.x = nozzle_x;
-        real_center_msg.point.y = nozzle_y;
-        real_center_msg.point.z = nozzle_z;
-        real_nozzle_pub_->publish(real_center_msg);
-
-        // Publish search area for debugging
-        nav_msgs::msg::Path search_area_msg;
-        search_area_msg.header = msg->header;
-
-        double r_in = nozzle_radius_m;
-        double r_out = nozzle_radius_m + seed_search_margin_m;
-        double start_angle = 0.0;
-        double end_angle = 2.0 * M_PI;
-
-        if (search_half_y == 1) { // top half (negative y)
-            start_angle = M_PI;
-            end_angle = 2.0 * M_PI;
-        } else if (search_half_y == -1) { // bottom half (positive y)
-            start_angle = 0.0;
-            end_angle = M_PI;
-        }
-
-        int num_pts = 30;
-        for (int i = 0; i <= num_pts; ++i) {
-            double theta = start_angle + (end_angle - start_angle) * (double)i / num_pts;
-            geometry_msgs::msg::PoseStamped p;
-            p.header = msg->header;
-            p.pose.position.x = nozzle_x + r_in * std::cos(theta);
-            p.pose.position.y = nozzle_y + r_in * std::sin(theta);
-            p.pose.position.z = nozzle_z;
-            p.pose.orientation.w = 1.0;
-            search_area_msg.poses.push_back(p);
-        }
-        for (int i = num_pts; i >= 0; --i) {
-            double theta = start_angle + (end_angle - start_angle) * (double)i / num_pts;
-            geometry_msgs::msg::PoseStamped p;
-            p.header = msg->header;
-            p.pose.position.x = nozzle_x + r_out * std::cos(theta);
-            p.pose.position.y = nozzle_y + r_out * std::sin(theta);
-            p.pose.position.z = nozzle_z;
-            p.pose.orientation.w = 1.0;
-            search_area_msg.poses.push_back(p);
-        }
-        if (!search_area_msg.poses.empty()) {
-            search_area_msg.poses.push_back(search_area_msg.poses.front());
-        }
-        search_area_pub_->publish(search_area_msg);
 
         auto t_step1 = std::chrono::high_resolution_clock::now();
 
         // ==============================================================================
         // Step 2: ROI Cropping & Layer Segmentation (Flood Fill)
         // ==============================================================================
-        int roi_radius = 40; // ~80x80 box, reduced for extra speed
+        int roi_radius = 100; // ~200x200 box to see more of the layer
         int roi_x = std::max(0, seed_point.x - roi_radius);
         int roi_y = std::max(0, seed_point.y - roi_radius);
         int roi_w = std::min(depth_img.cols - roi_x, 2 * roi_radius + 1);
@@ -458,11 +519,20 @@ private:
         // mask size needs to be +2 for floodfill
         cv::Mat mask = cv::Mat::zeros(roi_h + 2, roi_w + 2, CV_8UC1);
         int flags = 4 | (255 << 8) | cv::FLOODFILL_MASK_ONLY | cv::FLOODFILL_FIXED_RANGE;
+        
+        double lo_diff = use_asymmetric_tolerance ? depth_tolerance_low_m : depth_tolerance_m;
+        double up_diff = use_asymmetric_tolerance ? depth_tolerance_up_m : depth_tolerance_m;
+
         cv::floodFill(depth_roi, mask, seed_roi, cv::Scalar(255), 0, 
-                      cv::Scalar(depth_tolerance_m), cv::Scalar(depth_tolerance_m), flags);
+                      cv::Scalar(lo_diff), cv::Scalar(up_diff), flags);
 
         // Crop mask to actual ROI size
         cv::Mat mask_roi = mask(cv::Rect(1, 1, roi_w, roi_h));
+
+        if (use_morphology && morphology_kernel_size > 0) {
+            cv::Mat element = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(morphology_kernel_size, morphology_kernel_size));
+            cv::morphologyEx(mask_roi, mask_roi, cv::MORPH_OPEN, element);
+        }
 
         auto t_step2 = std::chrono::high_resolution_clock::now();
 
@@ -551,6 +621,18 @@ private:
 
         // Convert to 3D points
         std::vector<cv::Point3f> centerline_pts;
+        
+        // Prepend the 3D seed point so that the path passes exactly through it
+        float seed_z = depth_img.at<float>(seed_point.y, seed_point.x);
+        if (seed_z > 0.0f && !std::isnan(seed_z)) {
+            cv::Point3f seed_pt_3d(
+                (seed_point.x - cx) * seed_z / fx,
+                (seed_point.y - cy) * seed_z / fy,
+                seed_z
+            );
+            centerline_pts.push_back(seed_pt_3d);
+        }
+
         for (const auto& pt : ordered_skel) {
             cv::Point pt_global(pt.x + roi_x, pt.y + roi_y);
             float z = depth_img.at<float>(pt_global.y, pt_global.x);
@@ -584,45 +666,61 @@ private:
         // ==============================================================================
         // Step 4: True Arc Length & Target Point Evaluation
         // ==============================================================================
+        cv::Point3f nozzle_pt(nozzle_x, nozzle_y, nozzle_z);
+        float dist_nozzle_to_start = cv::norm(centerline_pts.front() - nozzle_pt);
+
         std::vector<float> path_lengths(centerline_pts.size(), 0.0f);
+        path_lengths[0] = dist_nozzle_to_start;
         for (size_t i = 1; i < centerline_pts.size(); ++i) {
             path_lengths[i] = path_lengths[i-1] + cv::norm(centerline_pts[i] - centerline_pts[i-1]);
         }
 
-        if (path_lengths.back() < target_distance_m) {
+        double required_len = std::max(min_path_length_m, target_distance_m);
+        if (path_lengths.back() < required_len) {
             early_return_step5_++;
             RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, 
-                "Centerline ended before reaching %.3f meters (reached %.3f).", target_distance_m, path_lengths.back());
+                "Centerline length (%.3f m) is less than required minimum length (%.3f m).", path_lengths.back(), required_len);
             check_print_diagnostics();
             return;
         }
 
         cv::Point3f target_pt;
         int target_idx = -1;
-        for (size_t i = 0; i < centerline_pts.size() - 1; ++i) {
-            if (path_lengths[i] <= target_distance_m && path_lengths[i+1] >= target_distance_m) {
-                target_idx = i;
-                break;
+
+        if (target_distance_m < dist_nozzle_to_start) {
+            // Target is on the segment between nozzle and the first skeleton point
+            float ratio = (dist_nozzle_to_start > 0.0f) ? (float)target_distance_m / dist_nozzle_to_start : 0.0f;
+            target_pt = nozzle_pt + (centerline_pts.front() - nozzle_pt) * ratio;
+            target_idx = 0;
+        } else {
+            for (size_t i = 0; i < centerline_pts.size() - 1; ++i) {
+                if (path_lengths[i] <= target_distance_m && path_lengths[i+1] >= target_distance_m) {
+                    target_idx = i;
+                    break;
+                }
+            }
+
+            if (target_idx != -1) {
+                float segment_len = path_lengths[target_idx+1] - path_lengths[target_idx];
+                float ratio = (segment_len > 0) ? (target_distance_m - path_lengths[target_idx]) / segment_len : 0.0f;
+                target_pt = centerline_pts[target_idx] + (centerline_pts[target_idx+1] - centerline_pts[target_idx]) * ratio;
+            } else {
+                target_pt = centerline_pts.back();
+                target_idx = centerline_pts.size() - 2;
             }
         }
 
-        if (target_idx != -1) {
-            float segment_len = path_lengths[target_idx+1] - path_lengths[target_idx];
-            float ratio = (segment_len > 0) ? (target_distance_m - path_lengths[target_idx]) / segment_len : 0.0f;
-            target_pt = centerline_pts[target_idx] + (centerline_pts[target_idx+1] - centerline_pts[target_idx]) * ratio;
-        } else {
-            target_pt = centerline_pts.back();
-            target_idx = centerline_pts.size() - 2;
-        }
-
-        // ==============================================================================
-        // Step 5: Advanced Model-Based Tangent Fitting (Segmented Line/Arc approximation)
-        // ==============================================================================
         int window_pts_half = 15; // Larger window (~31 points, i.e., 3cm total path) to resist local roughness
         std::vector<cv::Point3f> win_pts;
+        bool target_on_nozzle_seg = (target_distance_m < dist_nozzle_to_start);
+
+        if (target_on_nozzle_seg) {
+            win_pts.push_back(nozzle_pt);
+        }
+
         int start_w = std::max(0, target_idx - window_pts_half);
         int end_w = std::min((int)centerline_pts.size() - 1, target_idx + window_pts_half);
-        int target_local_idx = target_idx - start_w;
+        int target_local_idx = target_on_nozzle_seg ? 0 : (target_idx - start_w);
 
         for (int i = start_w; i <= end_w; ++i) {
             win_pts.push_back(centerline_pts[i]);
@@ -877,7 +975,11 @@ private:
             }
         } else {
             // Fallback for very short segment
-            target_tangent = centerline_pts[target_idx+1] - centerline_pts[target_idx];
+            if (target_distance_m < dist_nozzle_to_start) {
+                target_tangent = centerline_pts.front() - nozzle_pt;
+            } else {
+                target_tangent = centerline_pts[target_idx+1] - centerline_pts[target_idx];
+            }
         }
 
         float t_norm = cv::norm(target_tangent);
@@ -1095,6 +1197,64 @@ private:
             roi_pub_->publish(roi_msg);
         }
 
+        // ==============================================================================
+        // Step 8: Image-Based Debug Visualization
+        // ==============================================================================
+        if (debug_image_pub_->get_subscription_count() > 0) {
+            cv::Mat debug_img_8u;
+            cv::normalize(depth_img, debug_img_8u, 0, 255, cv::NORM_MINMAX, CV_8U);
+            
+            cv::Mat debug_img_bgr;
+            cv::cvtColor(debug_img_8u, debug_img_bgr, cv::COLOR_GRAY2BGR);
+
+            // Overlay the floodfill mask (transparent purple)
+            if (!mask_roi.empty()) {
+                for (int y = 0; y < mask_roi.rows; ++y) {
+                    for (int x = 0; x < mask_roi.cols; ++x) {
+                        if (mask_roi.at<uchar>(y, x) > 0) {
+                            int g_y = roi_y + y;
+                            int g_x = roi_x + x;
+                            if (g_x >= 0 && g_x < debug_img_bgr.cols && g_y >= 0 && g_y < debug_img_bgr.rows) {
+                                cv::Vec3b& pixel = debug_img_bgr.at<cv::Vec3b>(g_y, g_x);
+                                pixel[0] = std::min(255, (int)(pixel[0] * 0.7 + 255 * 0.3)); // Blue
+                                pixel[1] = std::min(255, (int)(pixel[1] * 0.7 + 0 * 0.3));   // Green
+                                pixel[2] = std::min(255, (int)(pixel[2] * 0.7 + 255 * 0.3)); // Red
+                            }
+                        }
+                    }
+                }
+            }
+
+            cv::circle(debug_img_bgr, cv::Point(u_n, v_n), r_inner_px, cv::Scalar(0, 255, 255), 1);
+            cv::circle(debug_img_bgr, cv::Point(u_n, v_n), r_outer_px, cv::Scalar(0, 255, 255), 1);
+
+            for (const auto& pt : ordered_skel) {
+                cv::Point global_pt(pt.x + roi_x, pt.y + roi_y);
+                if (global_pt.x >= 0 && global_pt.x < debug_img_bgr.cols && global_pt.y >= 0 && global_pt.y < debug_img_bgr.rows) {
+                    debug_img_bgr.at<cv::Vec3b>(global_pt.y, global_pt.x) = cv::Vec3b(0, 255, 0);
+                }
+            }
+
+            // Draw nozzle center (Blue)
+            cv::circle(debug_img_bgr, cv::Point(u_n, v_n), 4, cv::Scalar(255, 0, 0), -1);
+            // Draw seed point (Magenta)
+            cv::circle(debug_img_bgr, seed_point, 4, cv::Scalar(255, 0, 255), -1);
+
+            int target_u = std::round((target_pt.x * fx_ / target_pt.z) + cx_);
+            int target_v = std::round((target_pt.y * fy_ / target_pt.z) + cy_);
+            cv::circle(debug_img_bgr, cv::Point(target_u, target_v), 3, cv::Scalar(0, 165, 255), -1);
+
+            cv::Point3f arrow_end_3d = target_pt + target_tangent * 0.05f;
+            int arrow_u = std::round((arrow_end_3d.x * fx_ / arrow_end_3d.z) + cx_);
+            int arrow_v = std::round((arrow_end_3d.y * fy_ / arrow_end_3d.z) + cy_);
+            
+            cv::arrowedLine(debug_img_bgr, cv::Point(target_u, target_v), cv::Point(arrow_u, arrow_v), 
+                            cv::Scalar(0, 0, 255), 2, 8, 0, 0.3);
+
+            sensor_msgs::msg::Image::SharedPtr debug_msg = cv_bridge::CvImage(msg->header, "bgr8", debug_img_bgr).toImageMsg();
+            debug_image_pub_->publish(*debug_msg);
+        }
+
         auto t_end = std::chrono::high_resolution_clock::now();
         double ms_bridge = std::chrono::duration<double, std::milli>(t_bridge - t_start).count();
         double ms_step1  = std::chrono::duration<double, std::milli>(t_step1 - t_bridge).count();
@@ -1113,6 +1273,23 @@ private:
         check_print_diagnostics();
     }
 
+    void camera_info_callback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
+        fx_ = msg->k[0];
+        cx_ = msg->k[2];
+        fy_ = msg->k[4];
+        cy_ = msg->k[5];
+        has_camera_info_ = true;
+    }
+
+    double fx_, fy_, cx_, cy_;
+    bool has_camera_info_ = false;
+
+    double nozzle_x_ = 0.0;
+    double nozzle_y_ = 0.0;
+    double nozzle_z_ = 0.0;
+    bool has_nozzle_tf_ = false;
+
+    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;
     rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr nozzle_pub_; // Detected seed point
@@ -1122,6 +1299,7 @@ private:
     // Debug publishers
     rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr real_nozzle_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr search_area_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_image_pub_;
     
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr roi_pub_;
 
