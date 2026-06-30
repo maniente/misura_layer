@@ -64,12 +64,27 @@ ament_target_dependencies(moving_average_node
   rclcpp std_msgs
 )
 
+# --- 5. NODO STATIC SLICE EXTRACTOR ---
+add_executable(static_slice_extractor_node src/static_slice_extractor_node.cpp)
+target_include_directories(static_slice_extractor_node PUBLIC ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(static_slice_extractor_node ${OpenCV_LIBRARIES})
+ament_target_dependencies(static_slice_extractor_node
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  cv_bridge
+  tf2
+  tf2_geometry_msgs
+  tf2_ros
+)
+
 # Raggruppiamo tutte le installazioni in un solo comando
 install(TARGETS
   # misura_pc_node
   layer_tangent_tracker_node
   profile_measurement_node
   moving_average_node
+  static_slice_extractor_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

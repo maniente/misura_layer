@@ -157,6 +157,8 @@ public:
         // Seed Point search parameters
         this->declare_parameter("nozzle_radius_m", 0.012);
         this->declare_parameter("seed_search_margin_m", 0.002);
+        this->declare_parameter("num_search_rings", 3);
+        this->declare_parameter("search_ring_step_m", 0.001);
         this->declare_parameter("search_half_y", 1); // 1 = top half (y<0), -1 = bottom half (y>0), 0 = full circle
         this->declare_parameter("fixed_seed_angle_deg",-1.0);
         this->declare_parameter("seed_max_depth_offset_m", 0.01); // 2cm deeper than nozzle (under)
@@ -263,6 +265,8 @@ private:
         
         double nozzle_radius_m = this->get_parameter("nozzle_radius_m").as_double();
         double seed_search_margin_m = this->get_parameter("seed_search_margin_m").as_double();
+        int num_search_rings = this->get_parameter("num_search_rings").as_int();
+        double search_ring_step_m = this->get_parameter("search_ring_step_m").as_double();
         int search_half_y = this->get_parameter("search_half_y").as_int();
         double fixed_seed_angle_deg = this->get_parameter("fixed_seed_angle_deg").as_double();
         double seed_max_depth_offset_m = this->get_parameter("seed_max_depth_offset_m").as_double();
@@ -296,7 +300,7 @@ private:
         // ==============================================================================
         if (nozzle_z <= 0) {
             early_return_step1_++;
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Invalid nozzle_z depth.");
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Invalid nozzle_z depth: nozzle_z = %.4f", nozzle_z);
             check_print_diagnostics();
             return;
         }
@@ -306,7 +310,9 @@ private:
 
         if (u_n < 0 || u_n >= depth_img.cols || v_n < 0 || v_n >= depth_img.rows) {
             early_return_step1_++;
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Projected nozzle is out of image bounds.");
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "Projected nozzle out of image bounds: nozzle = (%d, %d), img = %dx%d, nozzle_3d = (%.3f, %.3f, %.3f)", 
+                u_n, v_n, depth_img.cols, depth_img.rows, nozzle_x, nozzle_y, nozzle_z);
             check_print_diagnostics();
             return;
         }
@@ -359,7 +365,7 @@ private:
         cv::Point seed_point(u_n, v_n);
          
         int r_inner_px = std::round((nozzle_radius_m * fx) / nozzle_z);
-        int r_outer_px = std::round(((nozzle_radius_m + seed_search_margin_m) * fx) / nozzle_z);
+        int r_outer_px = std::round(((nozzle_radius_m + (num_search_rings - 1) * search_ring_step_m) * fx) / nozzle_z);
         
         if (fixed_seed_angle_deg >= 0.0) {
             double theta = fixed_seed_angle_deg * M_PI / 180.0;
@@ -371,133 +377,196 @@ private:
                 seed_point = cv::Point(u, v);
             } else {
                 early_return_step2_++;
-                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Fixed seed angle falls outside image bounds.");
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                    "Fixed seed angle (%.1f deg) falls outside image bounds: projected = (%d, %d)", 
+                    fixed_seed_angle_deg, u, v);
                 check_print_diagnostics();
                 return;
             }
         } else {
-            float min_depth = std::numeric_limits<float>::max();
             float max_valid_depth = nozzle_z + seed_max_depth_offset_m;
             float min_valid_depth = nozzle_z - seed_min_depth_offset_m;
             
-            int debug_pixels_in_ring = 0;
-            int debug_pixels_depth_zero = 0;
-            int debug_pixels_too_deep = 0;
-            int debug_pixels_too_shallow = 0;
-            int debug_pixels_guided_out = 0;
-            std::vector<float> all_depths;
+            // Proposal 1: 1D Angular Profile Analysis (Strict Search Range constraint with N discrete rings)
+            std::vector<double> profile(360, -1.0);
+            std::vector<bool> valid(360, false);
+            int num_valid = 0;
+            
+            int count_total = 0;
+            int count_out_of_bounds = 0;
+            int count_nan_or_zero = 0;
+            int count_out_of_range = 0;
 
-            // Check if we have a previous path to guide the seed search direction (must be recent, < 0.5s)
-            bool use_guided_seed = false;
-            double guided_theta = 0.0;
-            if (has_last_seed_angle_ && !last_centerline_pts_.empty() && 
-                (this->now() - last_tangent_time_).seconds() < 0.5) {
-                double best_theta = -1e9;
-                double best_dist_diff = 1e9;
-                double target_r = (r_inner_px + r_outer_px) / 2.0;
-
-                // Estimate camera displacement: 300 mm/s speed * time delta
-                double dt = (this->now() - last_tangent_time_).seconds();
-                double speed = 0.3; // 300 mm/s
-                double shift_dist = speed * dt;
-                shift_dist = std::max(0.0, std::min(0.05, shift_dist)); // clamp to 5 cm max
-
-                for (const auto& p : last_centerline_pts_) {
-                    if (p.z <= 0.0) continue;
-                    
-                    // Shift the point backwards along the tangent (nozzle moved forward)
-                    cv::Point3f p_shifted = p + last_tangent_ * shift_dist;
-
-                    double u = (p_shifted.x * fx / p_shifted.z) + cx;
-                    double v = (p_shifted.y * fy / p_shifted.z) + cy;
-                    double dx = u - u_n;
-                    double dy = v - v_n;
-                    double dist = std::sqrt(dx * dx + dy * dy);
-
-                    if (dist >= r_inner_px && dist <= r_outer_px) {
-                        double diff = std::abs(dist - target_r);
-                        if (diff < best_dist_diff) {
-                            best_dist_diff = diff;
-                            best_theta = std::atan2(dy, dx);
-                        }
-                    }
-                }
-
-                if (best_theta < -1e8) {
-                    // Fallback: use the first point (old seed point) shifted
-                    const auto& p = last_centerline_pts_.front();
-                    if (p.z > 0.0) {
-                        cv::Point3f p_shifted = p + last_tangent_ * shift_dist;
-                        double u = (p_shifted.x * fx / p_shifted.z) + cx;
-                        double v = (p_shifted.y * fy / p_shifted.z) + cy;
-                        best_theta = std::atan2(v - v_n, u - u_n);
-                    }
-                }
-
-                if (best_theta > -1e8) {
-                    use_guided_seed = true;
-                    guided_theta = best_theta;
-                }
-            }
-
-            for (int v = v_n - r_outer_px; v <= v_n + r_outer_px; ++v) {
-                // Apply 180-degree arc constraint
-                if (search_half_y == 1 && v > v_n) continue; // Only top half (negative y)
-                if (search_half_y == -1 && v < v_n) continue; // Only bottom half (positive y)
+            for (int theta = 0; theta < 360; ++theta) {
+                double theta_rad = theta * M_PI / 180.0;
+                double sum_d = 0.0;
+                int count_d = 0;
                 
-                for (int u = u_n - r_outer_px; u <= u_n + r_outer_px; ++u) {
+                for (int j = 0; j < num_search_rings; ++j) {
+                    double r_m = nozzle_radius_m + j * search_ring_step_m;
+                    int r_px = std::round((r_m * fx) / nozzle_z);
+                    int u = std::round(u_n + r_px * std::cos(theta_rad));
+                    int v = std::round(v_n + r_px * std::sin(theta_rad));
+                    count_total++;
                     if (u >= 0 && u < depth_img.cols && v >= 0 && v < depth_img.rows) {
-                        float dist_px = std::sqrt((u - u_n)*(u - u_n) + (v - v_n)*(v - v_n));
-                        if (dist_px >= r_inner_px && dist_px <= r_outer_px) {
-                            debug_pixels_in_ring++;
-                            // Apply angular guidance constraint if available
-                            if (use_guided_seed) {
-                                double angle = std::atan2(v - v_n, u - u_n);
-                                double angle_diff = std::abs(angle - guided_theta);
-                                while (angle_diff > M_PI) angle_diff -= 2.0 * M_PI;
-                                angle_diff = std::abs(angle_diff);
-                                if (angle_diff > (30.0 * M_PI / 180.0)) {
-                                    debug_pixels_guided_out++;
-                                    continue; // Skip pixels outside the 30-degree sector
-                                }
-                            }
-
-                            float d = depth_img.at<float>(v, u);
-                            all_depths.push_back(d);
-                            // Valid concrete is strictly around the nozzle depth
-                            if (d <= 0.0f) {
-                                debug_pixels_depth_zero++;
-                            } else if (d > max_valid_depth) {
-                                debug_pixels_too_deep++;
-                            } else if (d < min_valid_depth) {
-                                debug_pixels_too_shallow++;
-                            } else if (d < min_depth) {
-                                min_depth = d;
-                                seed_point = cv::Point(u, v);
-                            }
+                        float d = depth_img.at<float>(v, u);
+                        if (d <= 0.0f || std::isnan(d)) {
+                            count_nan_or_zero++;
+                            continue;
                         }
+                        // Strictly enforce search range. Pixels outside the range are NOT used.
+                        if (d < min_valid_depth || d > max_valid_depth) {
+                            count_out_of_range++;
+                            continue;
+                        }
+                        sum_d += d;
+                        count_d++;
+                    } else {
+                        count_out_of_bounds++;
                     }
+                }
+                
+                if (count_d > 0) {
+                    profile[theta] = sum_d / count_d;
+                    valid[theta] = true;
+                    num_valid++;
                 }
             }
-            if (seed_point.x == u_n && seed_point.y == v_n) {
+            
+            if (num_valid == 0) {
                 early_return_step2_++;
-                
-                static int seed_fail_count = 0;
-                seed_fail_count++;
-                if (seed_fail_count % 15 == 0) {
-                    std::stringstream ss;
-                    int step = std::max(1, (int)all_depths.size() / 10);
-                    for (size_t i = 0; i < all_depths.size() && i < 10 * step; i += step) {
-                        ss << std::fixed << std::setprecision(3) << all_depths[i] << " ";
-                    }
-                    RCLCPP_WARN(this->get_logger(), 
-                        "[SEED DEBUG] Failed. Checked Ring Px: %d | Depth 0.0: %d | Too deep (>%.3fm): %d | Too shallow (<%.3fm): %d | Guided Out: %d\nSample Depths: %s", 
-                        debug_pixels_in_ring, debug_pixels_depth_zero, max_valid_depth, debug_pixels_too_deep, min_valid_depth, debug_pixels_too_shallow, debug_pixels_guided_out, ss.str().c_str());
-                }
-                
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                    "1D Angular Profile: No valid depth pixels found. Checked %d points: out-of-bounds=%d, NaN/zero=%d, out-of-range [%.3f, %.3f]=%d",
+                    count_total, count_out_of_bounds, count_nan_or_zero, min_valid_depth, max_valid_depth, count_out_of_range);
                 check_print_diagnostics();
                 return;
             }
+            
+            // Smooth the 1D profile using moving average, only averaging valid angles
+            std::vector<double> smoothed_profile(360, -1.0);
+            std::vector<bool> smoothed_valid(360, false);
+            int W = 5; // window size in degrees
+            int half_W = W / 2;
+            for (int i = 0; i < 360; ++i) {
+                double sum = 0.0;
+                int count = 0;
+                for (int dw = -half_W; dw <= half_W; ++dw) {
+                    int idx = (i + dw + 360) % 360;
+                    if (valid[idx]) {
+                        sum += profile[idx];
+                        count++;
+                    }
+                }
+                if (count > 0) {
+                    smoothed_profile[i] = sum / count;
+                    smoothed_valid[i] = true;
+                }
+            }
+            
+            // Determine allowed search sector
+            bool use_guided_seed = false;
+            int prev_deg = 0;
+            if (has_last_seed_angle_ && (this->now() - last_tangent_time_).seconds() < 0.5) {
+                use_guided_seed = true;
+                prev_deg = std::round(last_seed_angle_ * 180.0 / M_PI);
+                prev_deg = (prev_deg % 360 + 360) % 360;
+            }
+            
+            int best_theta = -1;
+            double min_val = std::numeric_limits<double>::max();
+            
+            auto is_angle_allowed = [&](int theta) {
+                if (use_guided_seed) {
+                    int diff = std::abs(theta - prev_deg);
+                    if (diff > 180) diff = 360 - diff;
+                    return diff <= 10; // 20 degree total window (matching user modification)
+                } else {
+                    if (search_half_y == 1) { // top half (negative y)
+                        return theta >= 180 && theta <= 359;
+                    } else if (search_half_y == -1) { // bottom half (positive y)
+                        return theta >= 0 && theta <= 180;
+                    } else { // full circle
+                        return true;
+                    }
+                }
+            };
+            
+            int count_allowed = 0;
+            int count_allowed_valid = 0;
+
+            for (int theta = 0; theta < 360; ++theta) {
+                if (is_angle_allowed(theta)) {
+                    count_allowed++;
+                    if (smoothed_valid[theta] && valid[theta]) {
+                        count_allowed_valid++;
+                        if (smoothed_profile[theta] < min_val) {
+                            min_val = smoothed_profile[theta];
+                            best_theta = theta;
+                        }
+                    }
+                }
+            }
+            
+            if (best_theta == -1) {
+                early_return_step2_++;
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                    "1D Angular Profile: Failed to find valid seed valley. Guided: %d, prev_deg: %d. Allowed sectors: %d, Valid in sector: %d (out of 360)",
+                    use_guided_seed ? 1 : 0, prev_deg, count_allowed, count_allowed_valid);
+                check_print_diagnostics();
+                return;
+            }
+            
+            // Find the exact pixel along the best angle's ray that is closest/highest (min depth) within valid range
+            double best_theta_rad = best_theta * M_PI / 180.0;
+            float min_d_ray = std::numeric_limits<float>::max();
+            cv::Point best_pt_ray(0, 0);
+            bool found_valid_pt = false;
+            
+            for (int j = 0; j < num_search_rings; ++j) {
+                double r_m = nozzle_radius_m + j * search_ring_step_m;
+                int r_px = std::round((r_m * fx) / nozzle_z);
+                int u = std::round(u_n + r_px * std::cos(best_theta_rad));
+                int v = std::round(v_n + r_px * std::sin(best_theta_rad));
+                if (u >= 0 && u < depth_img.cols && v >= 0 && v < depth_img.rows) {
+                    float d = depth_img.at<float>(v, u);
+                    if (d > 0.0f && !std::isnan(d) && d >= min_valid_depth && d <= max_valid_depth) {
+                        if (d < min_d_ray) {
+                            min_d_ray = d;
+                            best_pt_ray = cv::Point(u, v);
+                            found_valid_pt = true;
+                        }
+                    }
+                }
+            }
+            
+            if (!found_valid_pt) {
+                early_return_step2_++;
+                std::string ray_depths_str = "";
+                for (int j = 0; j < num_search_rings; ++j) {
+                    double r_m = nozzle_radius_m + j * search_ring_step_m;
+                    int r_px = std::round((r_m * fx) / nozzle_z);
+                    int u = std::round(u_n + r_px * std::cos(best_theta_rad));
+                    int v = std::round(v_n + r_px * std::sin(best_theta_rad));
+                    if (u >= 0 && u < depth_img.cols && v >= 0 && v < depth_img.rows) {
+                        float d = depth_img.at<float>(v, u);
+                        ray_depths_str += std::to_string(d) + " ";
+                    } else {
+                        ray_depths_str += "OOB ";
+                    }
+                }
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                    "1D Angular Profile: Selected best ray (%d deg) has no valid point. Depth range [%.3f, %.3f], values: %s",
+                    best_theta, min_valid_depth, max_valid_depth, ray_depths_str.c_str());
+                check_print_diagnostics();
+                return;
+            }
+            
+            seed_point = best_pt_ray;
+            
+            // Save seed state
+            last_seed_angle_ = best_theta_rad;
+            has_last_seed_angle_ = true;
+            last_tangent_time_ = this->now();
         }
 
 
@@ -546,9 +615,12 @@ private:
         std::vector<cv::Point> skel_pts;
         cv::findNonZero(skeleton_img, skel_pts);
 
+        int mask_count = cv::countNonZero(mask_roi);
         if (skel_pts.empty()) {
             early_return_step3_++;
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Skeletonization yielded no points.");
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "Skeletonization yielded no points. Mask ROI count: %d, Size: %dx%d",
+                mask_count, mask_roi.cols, mask_roi.rows);
             check_print_diagnostics();
             return;
         }
@@ -622,15 +694,15 @@ private:
         // Convert to 3D points
         std::vector<cv::Point3f> centerline_pts;
         
-        // Prepend the 3D seed point so that the path passes exactly through it
+        // Reconstruct the 3D seed point
+        cv::Point3f seed_pt_3d(0.0f, 0.0f, 0.0f);
         float seed_z = depth_img.at<float>(seed_point.y, seed_point.x);
         if (seed_z > 0.0f && !std::isnan(seed_z)) {
-            cv::Point3f seed_pt_3d(
+            seed_pt_3d = cv::Point3f(
                 (seed_point.x - cx) * seed_z / fx,
                 (seed_point.y - cy) * seed_z / fy,
                 seed_z
             );
-            centerline_pts.push_back(seed_pt_3d);
         }
 
         for (const auto& pt : ordered_skel) {
@@ -650,7 +722,9 @@ private:
 
         if (centerline_pts.size() < 3) {
             early_return_step4_++;
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Skeleton extraction failed to produce enough 3D points.");
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "Skeleton extraction failed to produce enough 3D points. ordered_skel size: %zu, centerline_pts size: %zu",
+                ordered_skel.size(), centerline_pts.size());
             check_print_diagnostics();
             return;
         }
@@ -658,16 +732,17 @@ private:
         // Publish the actual 3D refined nozzle point for debugging
         geometry_msgs::msg::PointStamped nozzle_msg;
         nozzle_msg.header = msg->header;
-        nozzle_msg.point.x = centerline_pts.front().x;
-        nozzle_msg.point.y = centerline_pts.front().y;
-        nozzle_msg.point.z = centerline_pts.front().z;
+        nozzle_msg.point.x = seed_pt_3d.x;
+        nozzle_msg.point.y = seed_pt_3d.y;
+        nozzle_msg.point.z = seed_pt_3d.z;
         nozzle_pub_->publish(nozzle_msg);
+
 
         // ==============================================================================
         // Step 4: True Arc Length & Target Point Evaluation
         // ==============================================================================
         cv::Point3f nozzle_pt(nozzle_x, nozzle_y, nozzle_z);
-        float dist_nozzle_to_start = cv::norm(centerline_pts.front() - nozzle_pt);
+        float dist_nozzle_to_start = (seed_z > 0.0f && !std::isnan(seed_z)) ? std::abs(seed_pt_3d.y - nozzle_y) : cv::norm(centerline_pts.front() - nozzle_pt);
 
         std::vector<float> path_lengths(centerline_pts.size(), 0.0f);
         path_lengths[0] = dist_nozzle_to_start;
@@ -1197,8 +1272,9 @@ private:
             roi_pub_->publish(roi_msg);
         }
 
+
         // ==============================================================================
-        // Step 8: Image-Based Debug Visualization
+        // Step 8: Image-Based Debug Visualization (Simplified for Test Phase)
         // ==============================================================================
         if (debug_image_pub_->get_subscription_count() > 0) {
             cv::Mat debug_img_8u;
@@ -1207,32 +1283,29 @@ private:
             cv::Mat debug_img_bgr;
             cv::cvtColor(debug_img_8u, debug_img_bgr, cv::COLOR_GRAY2BGR);
 
-            // Overlay the floodfill mask (transparent purple)
+            // Draw floodfill area (semi-transparent red overlay)
             if (!mask_roi.empty()) {
-                for (int y = 0; y < mask_roi.rows; ++y) {
-                    for (int x = 0; x < mask_roi.cols; ++x) {
-                        if (mask_roi.at<uchar>(y, x) > 0) {
-                            int g_y = roi_y + y;
-                            int g_x = roi_x + x;
-                            if (g_x >= 0 && g_x < debug_img_bgr.cols && g_y >= 0 && g_y < debug_img_bgr.rows) {
-                                cv::Vec3b& pixel = debug_img_bgr.at<cv::Vec3b>(g_y, g_x);
-                                pixel[0] = std::min(255, (int)(pixel[0] * 0.7 + 255 * 0.3)); // Blue
-                                pixel[1] = std::min(255, (int)(pixel[1] * 0.7 + 0 * 0.3));   // Green
-                                pixel[2] = std::min(255, (int)(pixel[2] * 0.7 + 255 * 0.3)); // Red
+                for (int r = 0; r < mask_roi.rows; ++r) {
+                    for (int c = 0; c < mask_roi.cols; ++c) {
+                        if (mask_roi.at<uchar>(r, c) > 0) {
+                            int py = roi_y + r;
+                            int px = roi_x + c;
+                            if (px >= 0 && px < debug_img_bgr.cols && py >= 0 && py < debug_img_bgr.rows) {
+                                cv::Vec3b& color = debug_img_bgr.at<cv::Vec3b>(py, px);
+                                color[0] = color[0] * 0.7;
+                                color[1] = color[1] * 0.7;
+                                color[2] = color[2] * 0.7 + 255 * 0.3;
                             }
                         }
                     }
                 }
             }
 
-            cv::circle(debug_img_bgr, cv::Point(u_n, v_n), r_inner_px, cv::Scalar(0, 255, 255), 1);
-            cv::circle(debug_img_bgr, cv::Point(u_n, v_n), r_outer_px, cv::Scalar(0, 255, 255), 1);
-
-            for (const auto& pt : ordered_skel) {
-                cv::Point global_pt(pt.x + roi_x, pt.y + roi_y);
-                if (global_pt.x >= 0 && global_pt.x < debug_img_bgr.cols && global_pt.y >= 0 && global_pt.y < debug_img_bgr.rows) {
-                    debug_img_bgr.at<cv::Vec3b>(global_pt.y, global_pt.x) = cv::Vec3b(0, 255, 0);
-                }
+            // Draw search ring boundaries (all N concentric rings)
+            for (int j = 0; j < num_search_rings; ++j) {
+                double r_m = nozzle_radius_m + j * search_ring_step_m;
+                int r_px = std::round((r_m * fx) / nozzle_z);
+                cv::circle(debug_img_bgr, cv::Point(u_n, v_n), r_px, cv::Scalar(0, 255, 255), 1);
             }
 
             // Draw nozzle center (Blue)
@@ -1240,20 +1313,59 @@ private:
             // Draw seed point (Magenta)
             cv::circle(debug_img_bgr, seed_point, 4, cv::Scalar(255, 0, 255), -1);
 
-            int target_u = std::round((target_pt.x * fx_ / target_pt.z) + cx_);
-            int target_v = std::round((target_pt.y * fy_ / target_pt.z) + cy_);
-            cv::circle(debug_img_bgr, cv::Point(target_u, target_v), 3, cv::Scalar(0, 165, 255), -1);
+            // Draw skeleton points (Green)
+            for (const auto& pt : ordered_skel) {
+                cv::Point pt_global(pt.x + roi_x, pt.y + roi_y);
+                if (pt_global.x >= 0 && pt_global.x < debug_img_bgr.cols &&
+                    pt_global.y >= 0 && pt_global.y < debug_img_bgr.rows) {
+                    debug_img_bgr.at<cv::Vec3b>(pt_global.y, pt_global.x) = cv::Vec3b(0, 255, 0);
+                }
+            }
 
-            cv::Point3f arrow_end_3d = target_pt + target_tangent * 0.05f;
-            int arrow_u = std::round((arrow_end_3d.x * fx_ / arrow_end_3d.z) + cx_);
-            int arrow_v = std::round((arrow_end_3d.y * fy_ / arrow_end_3d.z) + cy_);
-            
-            cv::arrowedLine(debug_img_bgr, cv::Point(target_u, target_v), cv::Point(arrow_u, arrow_v), 
-                            cv::Scalar(0, 0, 255), 2, 8, 0, 0.3);
+            // Draw target point (Red circle) and tangent arrow (Orange)
+            if (target_pt.z > 0.0f) {
+                int u_t = std::round((target_pt.x * fx) / target_pt.z + cx);
+                int v_t = std::round((target_pt.y * fy) / target_pt.z + cy);
+                
+                // Draw target point
+                if (u_t >= 0 && u_t < debug_img_bgr.cols && v_t >= 0 && v_t < debug_img_bgr.rows) {
+                    cv::circle(debug_img_bgr, cv::Point(u_t, v_t), 5, cv::Scalar(0, 0, 255), -1);
+                }
+                
+                // Project end of tangent vector (3 cm length)
+                cv::Point3f tangent_end_3d = target_pt + target_tangent * 0.03f;
+                if (tangent_end_3d.z > 0.0f) {
+                    int u_te = std::round((tangent_end_3d.x * fx) / tangent_end_3d.z + cx);
+                    int v_te = std::round((tangent_end_3d.y * fy) / tangent_end_3d.z + cy);
+                    
+                    if (u_t >= 0 && u_t < debug_img_bgr.cols && v_t >= 0 && v_t < debug_img_bgr.rows &&
+                        u_te >= 0 && u_te < debug_img_bgr.cols && v_te >= 0 && v_te < debug_img_bgr.rows) {
+                        cv::arrowedLine(debug_img_bgr, cv::Point(u_t, v_t), cv::Point(u_te, v_te), cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
+                    }
+                }
+
+                // Project cutting line (perpendicular to tangent, along y_loc, 2 cm each side)
+                cv::Point3f cutting_left_3d = target_pt - cv::Point3f(y_loc.x(), y_loc.y(), y_loc.z()) * 0.02f;
+                cv::Point3f cutting_right_3d = target_pt + cv::Point3f(y_loc.x(), y_loc.y(), y_loc.z()) * 0.02f;
+                
+                if (cutting_left_3d.z > 0.0f && cutting_right_3d.z > 0.0f) {
+                    int u_cl = std::round((cutting_left_3d.x * fx) / cutting_left_3d.z + cx);
+                    int v_cl = std::round((cutting_left_3d.y * fy) / cutting_left_3d.z + cy);
+                    int u_cr = std::round((cutting_right_3d.x * fx) / cutting_right_3d.z + cx);
+                    int v_cr = std::round((cutting_right_3d.y * fy) / cutting_right_3d.z + cy);
+                    
+                    if (u_cl >= 0 && u_cl < debug_img_bgr.cols && v_cl >= 0 && v_cl < debug_img_bgr.rows &&
+                        u_cr >= 0 && u_cr < debug_img_bgr.cols && v_cr >= 0 && v_cr < debug_img_bgr.rows) {
+                        cv::line(debug_img_bgr, cv::Point(u_cl, v_cl), cv::Point(u_cr, v_cr), cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
+                    }
+                }
+            }
 
             sensor_msgs::msg::Image::SharedPtr debug_msg = cv_bridge::CvImage(msg->header, "bgr8", debug_img_bgr).toImageMsg();
             debug_image_pub_->publish(*debug_msg);
         }
+
+        // nozzle_msg publishing has been moved to Step 3.
 
         auto t_end = std::chrono::high_resolution_clock::now();
         double ms_bridge = std::chrono::duration<double, std::milli>(t_bridge - t_start).count();
@@ -1266,10 +1378,11 @@ private:
         double ms_total  = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
-            "Profiling (ms) | Total: %.2f | Bridge: %.2f | S1 (Seed): %.2f | S2 (Flood): %.2f | S3 (Skel): %.2f | S4 (Tangent): %.2f | S5/6 (Pose/TF): %.2f | S7 (Slice): %.2f | Points: %zu",
-            ms_total, ms_bridge, ms_step1, ms_step2, ms_step3, ms_step4, ms_step56, ms_step7, slice_points.size());
+            "Profiling (ms) | Total: %.2f | Bridge: %.2f | S1 (1D Seed): %.2f | S2 (Flood): %.2f | S3 (Skel): %.2f | S4 (Tangent): %.2f | S5-6 (TF): %.2f | S7 (Slice): %.2f",
+            ms_total, ms_bridge, ms_step1, ms_step2, ms_step3, ms_step4, ms_step56, ms_step7);
 
         publish_count_++;
+        tracking_success = true;
         check_print_diagnostics();
     }
 
@@ -1309,6 +1422,7 @@ private:
 
     std::vector<cv::Point3f> last_centerline_pts_;
     bool has_last_seed_angle_ = false;
+    double last_seed_angle_ = 0.0;
 
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

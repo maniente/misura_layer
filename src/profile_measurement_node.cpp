@@ -53,6 +53,8 @@ public:
 
         // Un-commented as requested
         feature_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/feature_points", 10);
+        curve_publisher_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/fitted_curve", 10);
+        derivative_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/debug/derivative", 10);
 
         RCLCPP_INFO(this->get_logger(), "[Elaborazione] Nodo Avviato: Ricerca Feature Points e Misura tra Punti");
     }
@@ -528,22 +530,19 @@ private:
         t_measure = std::chrono::high_resolution_clock::now();
 
 
-        /*
-        density_pub_->publish(density_msg);
-        
-        pcl::PointCloud<pcl::PointXYZ>::Ptr deriv_cloud(new pcl::PointCloud<pcl::PointXYZ>());
-        for (int i = 0; i < num_bins; ++i) {
-            if (smooth_z[i] != -1000.0) {
-                double current_y = min_y + (i * step_y);
-                deriv_cloud->points.push_back(make_point(avg_x, current_y, diffs[i]));
+        {
+            pcl::PointCloud<pcl::PointXYZ>::Ptr deriv_cloud(new pcl::PointCloud<pcl::PointXYZ>());
+            for (int i = 0; i < num_bins; ++i) {
+                if (smooth_z[i] != -1000.0) {
+                    double current_y = min_y + (i * step_y);
+                    deriv_cloud->points.push_back(make_point(avg_x, current_y, diffs[i]));
+                }
             }
+            sensor_msgs::msg::PointCloud2 deriv_cloud_msg;
+            pcl::toROSMsg(*deriv_cloud, deriv_cloud_msg);
+            deriv_cloud_msg.header = msg->header;
+            derivative_pub_->publish(deriv_cloud_msg);
         }
-        sensor_msgs::msg::PointCloud2 deriv_cloud_msg;
-        pcl::toROSMsg(*deriv_cloud, deriv_cloud_msg);
-        deriv_cloud_msg.header = msg->header;
-        derivative_pub_->publish(deriv_cloud_msg);
-        
-        */
 
         // Pubblicazione Feature Points per RViz (Riabilitato)
         sensor_msgs::msg::PointCloud2 feature_msg;
@@ -551,64 +550,23 @@ private:
         feature_msg.header = msg->header;
         feature_publisher_->publish(feature_msg);
 
-        /*
-        // Pubblicazione Secondary Peaks per RViz e Plotter
-        pcl::PointCloud<pcl::PointXYZ>::Ptr secondary_peaks_cloud(new pcl::PointCloud<pcl::PointXYZ>());
-        // Inseriamo i punti per la visualizzazione (se trovati, altrimenti la cloud resta vuota)
-        // Siccome stiamo calcolando asse Y in positivo e in negativo, dobbiamo capire a che Y corrispondono
-        // Troviamo il Y effettivo se ci sono
-        if (secondary_peak_left_idx != -1) {
-            double raw_y_left_sec = min_y + secondary_peak_left_idx * step_y;
-            double raw_z_left_sec = smooth_z[secondary_peak_left_idx];
-            secondary_peaks_cloud->points.push_back(make_point(avg_x, raw_y_left_sec, raw_z_left_sec));
-        }
-        if (secondary_peak_right_idx != -1) {
-            double raw_y_right_sec = min_y + secondary_peak_right_idx * step_y;
-            double raw_z_right_sec = smooth_z[secondary_peak_right_idx];
-            secondary_peaks_cloud->points.push_back(make_point(avg_x, raw_y_right_sec, raw_z_right_sec));
-        }
-
-        sensor_msgs::msg::PointCloud2 secondary_peaks_msg;
-        pcl::toROSMsg(*secondary_peaks_cloud, secondary_peaks_msg);
-        secondary_peaks_msg.header = msg->header;
-        secondary_peaks_publisher_->publish(secondary_peaks_msg);
-
         // ==========================================
         // 4. PUBBLICAZIONE CURVE PER RVIZ / PLOTTER
         // ==========================================
-        pcl::PointCloud<pcl::PointXYZ>::Ptr curve_cloud(new pcl::PointCloud<pcl::PointXYZ>());
-        for (int i = 0; i < num_bins; ++i) {
-            if (smooth_z[i] != -1000.0) {
-                double current_y = min_y + (i * step_y);
-                curve_cloud->points.push_back(make_point(avg_x, current_y, smooth_z[i]));
-            }
-        }
-
-        sensor_msgs::msg::PointCloud2 curve_msg;
-        pcl::toROSMsg(*curve_cloud, curve_msg);
-        curve_msg.header = msg->header;
-        curve_publisher_->publish(curve_msg);
-
-        // Slice per RViz (ora congiunge diagonalmente i due feature point trovati)
-        if (valid_measurement) {
-            pcl::PointCloud<pcl::PointXYZ>::Ptr slice_cloud(new pcl::PointCloud<pcl::PointXYZ>());
-            double segment_step_y = (y_right - y_left) / 50.0;
-            double segment_step_z = (z_right - z_left) / 50.0;
-            
-            for (int i = 0; i <= 50; ++i) {
-                slice_cloud->points.push_back(make_point(
-                    avg_x, 
-                    y_left + (i * segment_step_y), 
-                    z_left + (i * segment_step_z)
-                ));
+        {
+            pcl::PointCloud<pcl::PointXYZ>::Ptr curve_cloud(new pcl::PointCloud<pcl::PointXYZ>());
+            for (int i = 0; i < num_bins; ++i) {
+                if (smooth_z[i] != -1000.0) {
+                    double current_y = min_y + (i * step_y);
+                    curve_cloud->points.push_back(make_point(avg_x, current_y, smooth_z[i]));
+                }
             }
 
-            sensor_msgs::msg::PointCloud2 slice_msg;
-            pcl::toROSMsg(*slice_cloud, slice_msg);
-            slice_msg.header = msg->header;
-            slice_publisher_->publish(slice_msg);
+            sensor_msgs::msg::PointCloud2 curve_msg;
+            pcl::toROSMsg(*curve_cloud, curve_msg);
+            curve_msg.header = msg->header;
+            curve_publisher_->publish(curve_msg);
         }
-        */
         auto t_end = std::chrono::high_resolution_clock::now();
         double ms_read = std::chrono::duration<double, std::milli>(t_read - start_time).count();
         double ms_voxel = std::chrono::duration<double, std::milli>(t_voxel - t_read).count();
@@ -647,6 +605,8 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr secondary_peaks_publisher_;
     */
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr feature_publisher_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr curve_publisher_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr derivative_pub_;
 
     // Variabili di stato per la stabilizzazione (EMA)
     bool first_measurement_ = true;

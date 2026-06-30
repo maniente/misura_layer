@@ -29,7 +29,10 @@ def generate_launch_description():
             executable='layer_tangent_tracker_node',
             name='layer_tangent_tracker_node',
             output='screen',
-            parameters=[{'use_sim_time': use_sim_time}]
+            parameters=[{'use_sim_time': use_sim_time}],
+            remappings=[
+               ('/camera/camera/depth/image_rect_raw', '/camera/camera/depth/image_rect_raw')
+            ]
         ),
         
         # 3. NODO ELABORAZIONE (Voxel e/o Fitting)
